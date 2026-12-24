@@ -1,0 +1,963 @@
+// Package splice runs one client request across replica attempts. It keeps
+// the token accounting that makes a mid-stream failover invisible to the
+// client: which tokens are committed, which text has been sent, where stop
+// strings are, and what each attempt must be told to continue.
+package splice
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
+	"go.opentelemetry.io/otel/trace/noop"
+
+	"github.com/JMBugarin/parity/internal/upstream"
+)
+
+// Upstream is the part of the vLLM client the engine needs.
+type Upstream interface {
+	Generate(ctx context.Context, base string, body []byte, hdr http.Header) (*upstream.Stream, error)
+	Abort(ctx context.Context, base string, ids ...string) error
+	Detokenize(ctx context.Context, base, model string, ids []int) (string, error)
+}
+
+// Lease is a replica held for one attempt.
+type Lease interface {
+	Name() string
+	URL() string
+	// Draining is closed when the replica leaves the ready set.
+	Draining() <-chan struct{}
+	// StallTimeout is how long the replica may go without a chunk.
+	StallTimeout() time.Duration
+	ObserveGap(time.Duration)
+	// Fail records a failure that should keep new requests away for a while.
+	Fail(reason string)
+	Release()
+}
+
+// Picker chooses replicas. Pick avoids the names in exclude when it can.
+type Picker interface {
+	Pick(ctx context.Context, exclude []string) (Lease, error)
+}
+
+// Observer receives events for metrics. Every method must be cheap.
+type Observer interface {
+	Attempt(replica string)
+	Failover(reason string)
+	Retry(reason string)
+	Resume(gap time.Duration, reprefill int)
+	Fenced()
+	Aborted(result string)
+	Reconciled(kind string)
+	FirstToken(d time.Duration)
+	InterToken(d time.Duration)
+	Violation(kind string)
+}
+
+type nopObserver struct{}
+
+func (nopObserver) Attempt(string)            {}
+func (nopObserver) Failover(string)           {}
+func (nopObserver) Retry(string)              {}
+func (nopObserver) Resume(time.Duration, int) {}
+func (nopObserver) Fenced()                   {}
+func (nopObserver) Aborted(string)            {}
+func (nopObserver) Reconciled(string)         {}
+func (nopObserver) FirstToken(time.Duration)  {}
+func (nopObserver) InterToken(time.Duration)  {}
+func (nopObserver) Violation(string)          {}
+
+type Config struct {
+	// MaxSplices bounds failovers after the first committed token.
+	MaxSplices int
+	// MaxRetries bounds plain retries before the first committed token.
+	MaxRetries        int
+	FirstTokenTimeout time.Duration
+	AbortTimeout      time.Duration
+	// DrainGrace is how long a stream may stay on a draining replica
+	// before it is moved.
+	DrainGrace time.Duration
+	// OutputMode is "text" (vLLM detokenizes) or "tokens" (the gateway
+	// renders placeholder text, for engines without a tokenizer).
+	OutputMode string
+	// VerifySplice checks the committed text against /detokenize on the
+	// new replica at every splice.
+	VerifySplice bool
+	// PickWait is how long to wait for any replica to become available.
+	PickWait time.Duration
+}
+
+func (c *Config) defaults() {
+	if c.MaxSplices == 0 {
+		c.MaxSplices = 2
+	}
+	if c.MaxRetries == 0 {
+		c.MaxRetries = 2
+	}
+	if c.FirstTokenTimeout == 0 {
+		c.FirstTokenTimeout = 30 * time.Second
+	}
+	if c.AbortTimeout == 0 {
+		c.AbortTimeout = 250 * time.Millisecond
+	}
+	if c.DrainGrace == 0 {
+		c.DrainGrace = 5 * time.Second
+	}
+	if c.OutputMode == "" {
+		c.OutputMode = "text"
+	}
+	if c.PickWait == 0 {
+		c.PickWait = 2 * time.Second
+	}
+}
+
+type Engine struct {
+	cfg    Config
+	up     Upstream
+	picker Picker
+	obs    Observer
+	tracer trace.Tracer
+	// inflight counts upstream reader goroutines, for leak checks.
+	inflight atomic.Int64
+	bg       sync.WaitGroup
+}
+
+// Wait blocks until background aborts and verifications have finished.
+func (e *Engine) Wait() { e.bg.Wait() }
+
+func NewEngine(cfg Config, up Upstream, picker Picker, obs Observer, tracer trace.Tracer) *Engine {
+	cfg.defaults()
+	if obs == nil {
+		obs = nopObserver{}
+	}
+	if tracer == nil {
+		tracer = noop.NewTracerProvider().Tracer("parity")
+	}
+	return &Engine{cfg: cfg, up: up, picker: picker, obs: obs, tracer: tracer}
+}
+
+func (e *Engine) Config() Config { return e.cfg }
+
+// Readers reports running upstream reader goroutines.
+func (e *Engine) Readers() int64 { return e.inflight.Load() }
+
+// Request is one client request after rendering.
+type Request struct {
+	ID          string
+	Rendered    *upstream.Rendered
+	Model       string
+	Stops       []string
+	IncludeStop bool
+	MaxTokens   int
+	MinTokens   int
+	// Header is forwarded on every generate call.
+	Header http.Header
+}
+
+// Sink receives committed output in order.
+type Sink interface {
+	// Delta sends text and the IDs of tokens committed with it. Either may
+	// be empty.
+	Delta(text string, ids []int) error
+	// Note reports a splice, for debug comments.
+	Note(n Note)
+}
+
+// Note describes one failover as seen by the gateway.
+type Note struct {
+	Attempt   int
+	Replica   string
+	From      string
+	Reason    string
+	Committed int
+	Gap       time.Duration
+}
+
+// AttemptInfo summarizes one attempt.
+type AttemptInfo struct {
+	N         int    `json:"attempt"`
+	Replica   string `json:"replica"`
+	StartAt   int    `json:"start_at"`
+	Tokens    int    `json:"tokens"`
+	End       string `json:"end"`
+	Reprefill int    `json:"reprefill_tokens"`
+}
+
+// Result is the outcome of Run.
+type Result struct {
+	FinishReason     string
+	StopReason       any
+	PromptTokens     int
+	CompletionTokens int
+	ReprefillTokens  int
+	Failovers        int
+	Attempts         []AttemptInfo
+	// Err is set when the request failed; Code is the HTTP status to use
+	// if nothing has been sent yet.
+	Err  error
+	Code int
+}
+
+// ErrClientGone means the client disconnected.
+var ErrClientGone = errors.New("client disconnected")
+
+type event struct {
+	attempt int
+	chunk   *upstream.Chunk
+	err     error
+	at      time.Time
+}
+
+type attempt struct {
+	n         int
+	lease     Lease
+	engineID  string
+	ctx       context.Context
+	cancel    context.CancelFunc
+	abandoned chan struct{}
+	once      sync.Once
+	stalled   atomic.Bool
+	span      trace.Span
+	startAt   int
+	tokens    int
+	firstAt   time.Time
+	lastAt    time.Time
+
+	verify     chan verdict
+	verifyDone bool
+	midChar    bool
+}
+
+func (a *attempt) abandon() {
+	a.once.Do(func() { close(a.abandoned) })
+	a.cancel()
+}
+
+// release lets a finished attempt's reader drain the rest of the stream so
+// the connection can be reused.
+func (a *attempt) release() {
+	a.once.Do(func() { close(a.abandoned) })
+}
+
+type verdict struct {
+	missing  string
+	midChar  bool
+	conflict bool
+	err      error
+}
+
+type session struct {
+	e   *Engine
+	req *Request
+	ctx context.Context
+	snk Sink
+
+	prompt    []int
+	committed []int
+	tentative []int
+	text      strings.Builder
+	stop      *StopMatcher
+
+	events   chan event
+	attempts []*attempt
+	failed   []string
+	splices  int
+	retries  int
+
+	res        Result
+	started    time.Time
+	lastSendAt time.Time
+	failAt     time.Time
+	resumeGap  bool
+
+	ptMu      sync.Mutex
+	ptailText *string
+}
+
+// Run serves the request, failing over as needed, and returns when the
+// stream is complete, has failed, or the client has gone.
+func (e *Engine) Run(ctx context.Context, req *Request, snk Sink) *Result {
+	s := &session{
+		e: e, req: req, ctx: ctx, snk: snk,
+		prompt:  req.Rendered.TokenIDs,
+		stop:    NewStopMatcher(req.Stops, req.IncludeStop),
+		events:  make(chan event, 64),
+		started: time.Now(),
+	}
+	s.res.PromptTokens = len(s.prompt)
+	defer s.cleanup()
+	s.run()
+	return &s.res
+}
+
+func (s *session) cleanup() {
+	for _, a := range s.attempts {
+		if mut == MutNoFence {
+			continue
+		}
+		a.abandon()
+	}
+}
+
+func (s *session) remaining() int { return s.req.MaxTokens - len(s.committed) }
+
+func (s *session) run() {
+	for {
+		if err := s.ctx.Err(); err != nil {
+			s.fail(ErrClientGone, 499)
+			return
+		}
+		if s.remaining() <= 0 {
+			s.finish("length", nil)
+			return
+		}
+		lease, err := s.pick()
+		if err != nil {
+			s.fail(err, http.StatusServiceUnavailable)
+			return
+		}
+		a, err := s.start(lease)
+		if err != nil {
+			lease.Release()
+			if s.res.Err != nil {
+				return
+			}
+			continue
+		}
+		done := s.consume(a)
+		lease.Release()
+		if done {
+			return
+		}
+	}
+}
+
+func (s *session) pick() (Lease, error) {
+	ctx, cancel := context.WithTimeout(s.ctx, s.e.cfg.PickWait)
+	defer cancel()
+	l, err := s.e.picker.Pick(ctx, s.failed)
+	if err != nil {
+		if s.ctx.Err() != nil {
+			return nil, ErrClientGone
+		}
+		return nil, fmt.Errorf("no replica available: %w", err)
+	}
+	return l, nil
+}
+
+func (s *session) fail(err error, code int) {
+	if code == 0 {
+		code = http.StatusBadGateway
+	}
+	if s.res.Err == nil {
+		s.res.Err, s.res.Code = err, code
+	}
+	s.res.CompletionTokens = len(s.committed)
+	if mut == MutUsageLastAttempt && len(s.attempts) > 0 {
+		s.res.CompletionTokens = s.attempts[len(s.attempts)-1].tokens
+	}
+}
+
+// finish completes the request. Tentative tokens are committed: the engine
+// ended the stream, so whatever text it produced for them is final.
+func (s *session) finish(reason string, stopReason any) {
+	if reason != "stop-string" {
+		s.commitTentative()
+		if out := s.stop.Flush(); out != "" {
+			s.deliver(out, nil)
+		}
+	}
+	if reason == "stop-string" {
+		reason = "stop"
+	}
+	s.res.FinishReason = reason
+	s.res.StopReason = stopReason
+	s.res.CompletionTokens = len(s.committed)
+	if mut == MutUsageLastAttempt && len(s.attempts) > 0 {
+		s.res.CompletionTokens = s.attempts[len(s.attempts)-1].tokens
+	}
+}
+
+func (s *session) commitTentative() {
+	if len(s.tentative) == 0 {
+		return
+	}
+	ids := s.tentative
+	s.tentative = nil
+	s.committed = append(s.committed, ids...)
+	if a := s.current(); a != nil {
+		a.tokens += len(ids)
+	}
+	s.deliver("", ids)
+}
+
+func (s *session) current() *attempt {
+	if len(s.attempts) == 0 {
+		return nil
+	}
+	return s.attempts[len(s.attempts)-1]
+}
+
+// start dispatches the next attempt.
+func (s *session) start(lease Lease) (*attempt, error) {
+	n := len(s.attempts) + 1
+	resume := append(append([]int(nil), s.prompt...), s.committed...)
+	if mut == MutResumeOffByOne && len(s.committed) > 0 {
+		resume = resume[:len(resume)-1]
+	}
+	maxTok := s.remaining()
+	if mut == MutMaxTokensUnreduced {
+		maxTok = s.req.MaxTokens
+	}
+	if mut == MutStopPerAttempt && n > 1 {
+		if out := s.stop.Flush(); out != "" {
+			s.deliver(out, nil)
+		}
+		s.stop = NewStopMatcher(s.req.Stops, s.req.IncludeStop)
+	}
+	id := s.req.ID + "-a" + strconv.Itoa(n)
+	body, err := s.req.Rendered.GenerateBody(upstream.Attempt{
+		RequestID:  id,
+		TokenIDs:   resume,
+		MaxTokens:  maxTok,
+		MinTokens:  max(0, s.req.MinTokens-len(s.committed)),
+		OutputMode: s.e.cfg.OutputMode,
+	})
+	if err != nil {
+		s.fail(err, http.StatusInternalServerError)
+		return nil, err
+	}
+	actx, cancel := context.WithCancel(s.ctx)
+	spanCtx, span := s.e.tracer.Start(s.ctx, "upstream.attempt", trace.WithAttributes(
+		attribute.Int("parity.attempt", n),
+		attribute.String("parity.replica", lease.Name()),
+		attribute.Int("parity.resume_at", len(s.committed)),
+		attribute.Int("parity.prompt_tokens", len(resume)),
+	))
+	a := &attempt{
+		n: n, lease: lease, engineID: upstream.EngineRequestID(id),
+		ctx: actx, cancel: cancel, abandoned: make(chan struct{}),
+		span: span, startAt: len(s.committed),
+	}
+	s.attempts = append(s.attempts, a)
+	s.e.obs.Attempt(lease.Name())
+	if n > 1 {
+		prev := s.attempts[n-2]
+		s.snk.Note(Note{Attempt: n, Replica: lease.Name(), From: prev.lease.Name(), Reason: s.res.Attempts[n-2].End, Committed: len(s.committed)})
+	}
+	reprefill := 0
+	if n > 1 {
+		reprefill = len(resume)
+		s.res.ReprefillTokens += reprefill
+	}
+	s.res.Attempts = append(s.res.Attempts, AttemptInfo{N: n, Replica: lease.Name(), StartAt: len(s.committed), Reprefill: reprefill})
+
+	if n > 1 && len(s.committed) > 0 && s.e.cfg.OutputMode == "text" && s.e.cfg.VerifySplice && mut != MutNaiveText {
+		a.verify = make(chan verdict, 1)
+		committed, sent := append([]int(nil), s.committed...), s.text.String()
+		s.e.bg.Go(func() { s.verifyText(a, committed, sent) })
+	}
+
+	hdr := http.Header{}
+	for k, v := range s.req.Header {
+		hdr[k] = v
+	}
+	hdr.Set("X-Request-Id", id)
+	hdr.Set("X-Parity-Attempt", strconv.Itoa(n))
+	injectTrace(spanCtx, hdr)
+
+	stream, err := s.e.up.Generate(actx, lease.URL(), body, hdr)
+	if err != nil {
+		var ue *upstream.Error
+		if !errors.As(err, &ue) {
+			ue = &upstream.Error{Kind: upstream.KindConnect, Err: err}
+		}
+		reason := "connect"
+		if ue.Kind == upstream.KindStatus {
+			reason = "5xx"
+		}
+		s.endAttempt(a, reason)
+		if s.ctx.Err() != nil {
+			s.fail(ErrClientGone, 499)
+			return nil, err
+		}
+		if !ue.Retryable() {
+			s.fail(ue, ue.Status)
+			return nil, err
+		}
+		lease.Fail(reason)
+		s.recordFailure(a, reason, ue)
+		return nil, err
+	}
+	s.e.inflight.Add(1)
+	go s.read(a, stream)
+	return a, nil
+}
+
+// read pumps one attempt's chunks into the session. The watchdog cancels
+// the stream when no event arrives in time; it does not run while the
+// session is busy, so a slow client cannot cause a false stall.
+func (s *session) read(a *attempt, st *upstream.Stream) {
+	defer s.e.inflight.Add(-1)
+	defer st.Close()
+	first := true
+	timer := time.AfterFunc(time.Hour, func() {
+		a.stalled.Store(true)
+		a.cancel()
+	})
+	defer timer.Stop()
+	for {
+		d := a.lease.StallTimeout()
+		if first {
+			d = s.e.cfg.FirstTokenTimeout
+		}
+		timer.Reset(d)
+		ch, err := st.Next()
+		fired := !timer.Stop()
+		if err != nil && fired && a.stalled.Load() {
+			err = errStall
+		}
+		if ch != nil && len(ch.Choices) > 0 && len(ch.Choices[0].TokenIDs) > 0 {
+			first = false
+		}
+		ev := event{attempt: a.n, chunk: ch, err: err, at: time.Now()}
+		if mut == MutNoFence {
+			select {
+			case s.events <- ev:
+			case <-time.After(5 * time.Second):
+				return
+			}
+		} else {
+			select {
+			case s.events <- ev:
+			case <-a.abandoned:
+				if err == nil {
+					timer.Reset(s.e.cfg.AbortTimeout)
+					st.Drain()
+				}
+				return
+			}
+		}
+		if err != nil {
+			if errors.Is(err, upstream.ErrDone) {
+				st.Drain()
+			}
+			return
+		}
+	}
+}
+
+var errStall = errors.New("stall: no chunk within the stall timeout")
+
+// consume handles one attempt until the request finishes or the attempt
+// fails. It returns true when the request is complete.
+func (s *session) consume(a *attempt) bool {
+	var drainTimer <-chan time.Time
+	draining := a.lease.Draining()
+	for {
+		select {
+		case <-s.ctx.Done():
+			s.endAttempt(a, "client_cancel")
+			s.abortAsync(a, "client_cancel")
+			s.fail(ErrClientGone, 499)
+			return true
+		case <-draining:
+			draining = nil
+			drainTimer = time.After(s.e.cfg.DrainGrace)
+		case <-drainTimer:
+			return s.failover(a, "drain", nil)
+		case ev := <-s.events:
+			if ev.attempt != a.n && mut != MutNoFence {
+				s.e.obs.Fenced()
+				continue
+			}
+			if ev.err != nil {
+				if errors.Is(ev.err, upstream.ErrDone) {
+					// [DONE] without a finish_reason: the stream ended early.
+					return s.failover(a, "eof", ev.err)
+				}
+				return s.failover(a, reasonOf(ev.err), ev.err)
+			}
+			if done, next := s.handle(a, ev); next {
+				return done
+			}
+		}
+	}
+}
+
+func reasonOf(err error) string {
+	if errors.Is(err, errStall) {
+		return "stall"
+	}
+	var ue *upstream.Error
+	if errors.As(err, &ue) {
+		switch ue.Kind {
+		case upstream.KindEvent:
+			return "error_event"
+		case upstream.KindTruncated:
+			return "reset"
+		case upstream.KindEOF:
+			return "eof"
+		case upstream.KindReset, upstream.KindConnect:
+			return "reset"
+		case upstream.KindStatus:
+			return "5xx"
+		}
+	}
+	return "reset"
+}
+
+// handle processes one chunk. next is true when consume should return.
+func (s *session) handle(a *attempt, ev event) (done, next bool) {
+	ch := ev.chunk
+	if len(ch.Choices) == 0 {
+		return false, false
+	}
+	c := ch.Choices[0]
+	ids := c.TokenIDs
+	if len(ids) > 0 {
+		if !a.lastAt.IsZero() {
+			gap := ev.at.Sub(a.lastAt)
+			a.lease.ObserveGap(gap)
+			s.e.obs.InterToken(gap)
+		} else if a.n == 1 {
+			s.e.obs.FirstToken(ev.at.Sub(s.started))
+		}
+		if a.firstAt.IsZero() {
+			a.firstAt = ev.at
+		}
+		a.lastAt = ev.at
+	}
+	text := ""
+	if s.e.cfg.OutputMode == "tokens" {
+		text = placeholder(ids)
+	} else if c.Text != nil {
+		text = *c.Text
+	}
+	if a.verify != nil && !a.verifyDone && (len(ids) > 0 || text != "") {
+		v := <-a.verify
+		a.verifyDone = true
+		s.applyVerdict(a, v)
+		if s.res.FinishReason != "" {
+			s.endAttempt(a, "stop_string")
+			s.abortAsync(a, "stop_string")
+			return true, true
+		}
+	}
+	if a.midChar && text != "" {
+		text = s.repairMidChar(a, ids, text)
+	}
+	finish := ""
+	if c.FinishReason != nil {
+		finish = *c.FinishReason
+	}
+	if s.accept(a, ids, text, finish != "") {
+		s.endAttempt(a, "stop_string")
+		s.abortAsync(a, "stop_string")
+		return true, true
+	}
+	switch finish {
+	case "":
+		return false, false
+	case "stop", "length":
+		var sr any
+		if len(c.StopReason) > 0 && string(c.StopReason) != "null" {
+			sr = rawToAny(c.StopReason)
+		}
+		s.endAttempt(a, finish)
+		s.finish(finish, sr)
+		return true, true
+	default:
+		// "abort" or "error" that the gateway did not ask for: the engine
+		// gave up on the request, so move it.
+		return s.failover(a, "engine_"+finish, fmt.Errorf("engine finished with %q", finish)), true
+	}
+}
+
+// accept applies the commit rule and returns true if a stop string ended
+// the request. vLLM releases text only at token boundaries where the decoded
+// string is complete, so a token whose chunk carries text is fully reflected
+// in the text sent. A token whose chunk has no text may be the first part
+// of a character, so it stays tentative and is not part of a resume prompt.
+func (s *session) accept(a *attempt, ids []int, text string, final bool) bool {
+	s.tentative = append(s.tentative, ids...)
+	if text == "" && !final && mut != MutNaiveText && s.e.cfg.OutputMode == "text" {
+		return false
+	}
+	newIDs := s.tentative
+	s.tentative = nil
+	s.committed = append(s.committed, newIDs...)
+	a.tokens += len(newIDs)
+	return s.emit(text, newIDs)
+}
+
+// emit runs text through the stop matcher and on to the client.
+func (s *session) emit(text string, ids []int) bool {
+	s.text.WriteString(text)
+	out, matched, stop := s.stop.Feed(text)
+	s.deliver(out, ids)
+	if matched {
+		s.finish("stop-string", stop)
+		return true
+	}
+	return false
+}
+
+func (s *session) deliver(text string, ids []int) {
+	if text == "" && len(ids) == 0 {
+		return
+	}
+	if s.resumeGap && text != "" {
+		s.resumeGap = false
+		s.e.obs.Resume(time.Since(s.failAt), s.res.ReprefillTokens)
+	}
+	s.lastSendAt = time.Now()
+	if err := s.snk.Delta(text, ids); err != nil {
+		s.fail(ErrClientGone, 499)
+	}
+}
+
+func (s *session) endAttempt(a *attempt, end string) {
+	for i := range s.res.Attempts {
+		if s.res.Attempts[i].N == a.n {
+			s.res.Attempts[i].Tokens = a.tokens
+			s.res.Attempts[i].End = end
+		}
+	}
+	a.span.SetAttributes(attribute.String("parity.end", end), attribute.Int("parity.tokens", a.tokens))
+	switch end {
+	case "stop", "length", "stop_string":
+	default:
+		a.span.SetStatus(codes.Error, end)
+	}
+	a.span.End()
+	if mut == MutNoFence {
+		return
+	}
+	if end == "stop" || end == "length" {
+		a.release()
+		return
+	}
+	a.abandon()
+}
+
+// failover ends attempt a after a failure and decides whether to go on.
+// It returns true when the request is over.
+func (s *session) failover(a *attempt, reason string, cause error) bool {
+	if s.ctx.Err() != nil {
+		s.endAttempt(a, "client_cancel")
+		s.abortAsync(a, "client_cancel")
+		s.fail(ErrClientGone, 499)
+		return true
+	}
+	if s.res.Err != nil {
+		s.endAttempt(a, reason)
+		return true
+	}
+	s.endAttempt(a, reason)
+	switch reason {
+	case "stall", "drain":
+		s.abortSync(a, reason)
+	case "reset", "eof":
+		s.abortAsync(a, reason)
+	}
+	if reason != "drain" {
+		a.lease.Fail(reason)
+	}
+	if s.remaining() <= 0 && len(s.tentative) == 0 {
+		s.finish("length", nil)
+		return true
+	}
+	return !s.recordFailure(a, reason, cause)
+}
+
+// recordFailure counts a failed attempt against the retry or splice budget
+// and returns false when the budget is spent.
+func (s *session) recordFailure(a *attempt, reason string, cause error) bool {
+	s.failed = append(s.failed, a.lease.Name())
+	s.tentative = nil
+	s.failAt = time.Now()
+	if !a.lastAt.IsZero() {
+		s.failAt = a.lastAt
+	}
+	if !s.lastSendAt.IsZero() {
+		s.failAt = s.lastSendAt
+	}
+	a.span.AddEvent("failure", trace.WithAttributes(attribute.String("parity.reason", reason)))
+	if len(s.committed) == 0 {
+		s.retries++
+		s.e.obs.Retry(reason)
+		if s.retries > s.e.cfg.MaxRetries {
+			s.fail(fmt.Errorf("gave up after %d attempts: %v", len(s.attempts), cause), http.StatusBadGateway)
+			return false
+		}
+		return true
+	}
+	s.splices++
+	s.res.Failovers++
+	s.e.obs.Failover(reason)
+	if s.splices > s.e.cfg.MaxSplices {
+		s.fail(fmt.Errorf("gave up after %d failovers: %v", s.splices-1, cause), http.StatusBadGateway)
+		return false
+	}
+	s.resumeGap = true
+	trace.SpanFromContext(s.ctx).AddEvent("splice", trace.WithAttributes(
+		attribute.String("parity.reason", reason),
+		attribute.String("parity.from", a.lease.Name()),
+		attribute.Int("parity.committed", len(s.committed)),
+	))
+	return true
+}
+
+func (s *session) abortSync(a *attempt, why string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(s.ctx), s.e.cfg.AbortTimeout)
+	defer cancel()
+	if err := s.e.up.Abort(ctx, a.lease.URL(), a.engineID); err != nil {
+		s.e.obs.Aborted("error")
+		return
+	}
+	s.e.obs.Aborted("ok")
+}
+
+func (s *session) abortAsync(a *attempt, why string) {
+	s.e.bg.Go(func() { s.abortSync(a, why) })
+}
+
+// verifyText compares the text sent so far with the new replica's
+// detokenization of the committed tokens. It finds text an old replica held
+// back and never sent, and resume prompts that end inside a character.
+func (s *session) verifyText(a *attempt, committed []int, sent string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(s.ctx), s.e.cfg.AbortTimeout*4)
+	defer cancel()
+	d, err := s.decodeOutput(ctx, a.lease, committed)
+	if err != nil {
+		a.verify <- verdict{err: err}
+		return
+	}
+	a.verify <- judge(d, sent)
+}
+
+func judge(decoded, sent string) verdict {
+	if decoded == sent {
+		return verdict{}
+	}
+	if strings.HasPrefix(decoded, sent) {
+		rest := decoded[len(sent):]
+		trimmed := strings.TrimRight(rest, "\uFFFD")
+		return verdict{missing: trimmed, midChar: len(trimmed) != len(rest)}
+	}
+	return verdict{conflict: true}
+}
+
+func (s *session) applyVerdict(a *attempt, v verdict) {
+	switch {
+	case v.err != nil:
+		s.e.obs.Reconciled("verify_error")
+	case v.conflict:
+		s.e.obs.Reconciled("conflict")
+		s.e.obs.Violation("text_conflict")
+	default:
+		if v.missing != "" {
+			s.e.obs.Reconciled("missing_suffix")
+			if mut != MutNoMissingSuffix {
+				s.emit(v.missing, nil)
+			}
+		}
+		if v.midChar {
+			s.e.obs.Reconciled("mid_char")
+			a.midChar = true
+		}
+	}
+}
+
+// repairMidChar replaces the first text chunk after a resume that began
+// inside a character. vLLM's detokenizer emits the whole prompt there; the
+// text the client should see is the exact decode of the committed tokens.
+func (s *session) repairMidChar(a *attempt, ids []int, engineText string) string {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(s.ctx), s.e.cfg.AbortTimeout*4)
+	defer cancel()
+	all := append(append(append([]int(nil), s.committed...), s.tentative...), ids...)
+	d, err := s.decodeOutput(ctx, a.lease, all)
+	if err != nil {
+		s.e.obs.Reconciled("verify_error")
+		a.midChar = false
+		return engineText
+	}
+	clean := strings.TrimRight(d, "\uFFFD")
+	sent := s.text.String()
+	if !strings.HasPrefix(clean, sent) {
+		s.e.obs.Violation("text_conflict")
+		a.midChar = false
+		return engineText
+	}
+	if len(clean) == len(d) {
+		a.midChar = false
+	}
+	return clean[len(sent):]
+}
+
+// decodeOutput detokenizes output tokens in the context of the prompt's
+// tail, so tokenizers that drop a leading space at the start of a sequence
+// decode the same way they do mid-stream.
+func (s *session) decodeOutput(ctx context.Context, l Lease, out []int) (string, error) {
+	ptail := s.prompt[len(s.prompt)-min(4, len(s.prompt)):]
+	s.ptMu.Lock()
+	pt := s.ptailText
+	s.ptMu.Unlock()
+	if pt == nil {
+		t, err := s.e.up.Detokenize(ctx, l.URL(), s.req.Model, ptail)
+		if err != nil {
+			return "", err
+		}
+		pt = &t
+		s.ptMu.Lock()
+		s.ptailText = pt
+		s.ptMu.Unlock()
+	}
+	full, err := s.e.up.Detokenize(ctx, l.URL(), s.req.Model, append(append([]int(nil), ptail...), out...))
+	if err != nil {
+		return "", err
+	}
+	if strings.HasPrefix(full, *pt) && !strings.Contains(*pt, "\uFFFD") {
+		return full[len(*pt):], nil
+	}
+	return s.e.up.Detokenize(ctx, l.URL(), s.req.Model, out)
+}
+
+// placeholder renders tokens as text for engines that return token IDs
+// only, in vLLM's "token_id:N" form.
+func placeholder(ids []int) string {
+	var b strings.Builder
+	for _, id := range ids {
+		b.WriteString("token_id:")
+		b.WriteString(strconv.Itoa(id))
+		b.WriteByte(' ')
+	}
+	return b.String()
+}
+
+func rawToAny(b []byte) any {
+	var v any
+	if err := json.Unmarshal(b, &v); err != nil {
+		return string(b)
+	}
+	if f, ok := v.(float64); ok && f == float64(int64(f)) {
+		return int64(f)
+	}
+	return v
+}
+
+func injectTrace(ctx context.Context, h http.Header) {
+	propagation.TraceContext{}.Inject(ctx, propagation.HeaderCarrier(h))
+}
