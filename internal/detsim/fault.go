@@ -121,11 +121,28 @@ func parseFault(spec string) (Fault, error) {
 	return f, nil
 }
 
+// For returns attempt's fault with the "*" entry filled in underneath it,
+// so "*:holdback;1:die@9" holds text back on the attempt that dies too.
 func (p Plan) For(attempt int) Fault {
-	if f, ok := p[attempt]; ok {
-		return f
+	base := p[0]
+	f, ok := p[attempt]
+	if !ok {
+		return base
 	}
-	return p[0]
+	if f.Kind == "" {
+		f.Kind, f.At, f.Pause = base.Kind, base.At, base.Pause
+	}
+	if f.Drip == 0 {
+		f.Drip = base.Drip
+	}
+	if f.SlowFirst == 0 {
+		f.SlowFirst = base.SlowFirst
+	}
+	if f.Chunk == 0 {
+		f.Chunk = base.Chunk
+	}
+	f.Holdback = f.Holdback || base.Holdback
+	return f
 }
 
 // String renders the plan in the header format, attempts in order.
