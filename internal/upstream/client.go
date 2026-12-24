@@ -161,10 +161,7 @@ func (c *Client) post(ctx context.Context, hc *http.Client, url string, body []b
 		}
 		e := classify(err)
 		if e.Kind == KindReset || e.Kind == KindEOF {
-			var op *net.OpError
-			if errors.As(err, &op) && op.Op == "dial" {
-				e.Kind = KindConnect
-			}
+			e.Kind = KindConnect
 		}
 		return nil, e
 	}
