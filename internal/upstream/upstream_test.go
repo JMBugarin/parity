@@ -240,3 +240,28 @@ func TestFaultTransportCutsAfterEvents(t *testing.T) {
 		t.Fatalf("events before the cut: %d", n)
 	}
 }
+
+func TestRenderTokenOnlyAndResolved(t *testing.T) {
+	for _, tc := range []struct {
+		response string
+		want     int
+		model    string
+	}{
+		{`{"token_ids":[1,2]}`, 24, "parity"},
+		{`{"token_ids":[1,2],"sampling_params":{"max_tokens":7},"model":"resolved"}`, 7, "resolved"},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, tc.response) }))
+		got, err := New(Options{}).Render(context.Background(), srv.URL, []byte(`{"messages":[],"model":"parity","max_tokens":100,"max_completion_tokens":24,"ignore_eos":true,"temperature":0}`), nil)
+		srv.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if maxTokens, ok := got.Int("max_tokens"); !ok || maxTokens != tc.want || got.Model != tc.model {
+			t.Fatalf("got %+v", got)
+		}
+		ignore, _ := got.Bool("ignore_eos")
+		if ignore != (tc.model == "parity") || got.Sampling["messages"] != nil {
+			t.Fatalf("sampling: %v", got.Sampling)
+		}
+	}
+}
