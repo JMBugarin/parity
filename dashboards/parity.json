@@ -11,13 +11,14 @@
         "x": 0,
         "y": 0,
         "w": 12,
-        "h": 8
+        "h": 7
       },
       "targets": [
         {
           "expr": "sum by (code) (rate(parity_requests_total[1m]))",
           "refId": "A",
-          "format": "time_series"
+          "format": "time_series",
+          "legendFormat": "HTTP {{code}}"
         }
       ]
     },
@@ -29,13 +30,14 @@
         "x": 12,
         "y": 0,
         "w": 12,
-        "h": 8
+        "h": 7
       },
       "targets": [
         {
           "expr": "sum(parity_active_streams)",
           "refId": "A",
-          "format": "time_series"
+          "format": "time_series",
+          "legendFormat": "streams"
         }
       ]
     },
@@ -45,33 +47,35 @@
       "type": "timeseries",
       "gridPos": {
         "x": 0,
-        "y": 8,
+        "y": 7,
         "w": 12,
-        "h": 8
+        "h": 7
       },
       "targets": [
         {
           "expr": "sum by (reason) (rate(parity_failovers_total[1m]))",
           "refId": "A",
-          "format": "time_series"
+          "format": "time_series",
+          "legendFormat": "{{reason}}"
         }
       ]
     },
     {
       "id": 4,
-      "title": "Resume gap in seconds",
-      "type": "heatmap",
+      "title": "Resume gap p95 in seconds",
+      "type": "timeseries",
       "gridPos": {
         "x": 12,
-        "y": 8,
+        "y": 7,
         "w": 12,
-        "h": 8
+        "h": 7
       },
       "targets": [
         {
-          "expr": "sum by (le) (rate(parity_time_to_resume_seconds_bucket[1m]))",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(parity_time_to_resume_seconds_bucket[1m])))",
           "refId": "A",
-          "format": "heatmap"
+          "format": "time_series",
+          "legendFormat": "resume p95"
         }
       ]
     },
@@ -81,15 +85,16 @@
       "type": "timeseries",
       "gridPos": {
         "x": 0,
-        "y": 16,
+        "y": 14,
         "w": 12,
-        "h": 8
+        "h": 7
       },
       "targets": [
         {
           "expr": "sum(rate(parity_reprefill_tokens_sum[1m])) / sum(rate(parity_reprefill_tokens_count[1m]))",
           "refId": "A",
-          "format": "time_series"
+          "format": "time_series",
+          "legendFormat": "tokens"
         }
       ]
     },
@@ -99,15 +104,16 @@
       "type": "timeseries",
       "gridPos": {
         "x": 12,
-        "y": 16,
+        "y": 14,
         "w": 12,
-        "h": 8
+        "h": 7
       },
       "targets": [
         {
           "expr": "histogram_quantile(0.95, sum by (le) (rate(parity_ttft_seconds_bucket[1m])))",
           "refId": "A",
-          "format": "time_series"
+          "format": "time_series",
+          "legendFormat": "TTFT p95"
         }
       ]
     },
@@ -117,15 +123,16 @@
       "type": "timeseries",
       "gridPos": {
         "x": 0,
-        "y": 24,
+        "y": 21,
         "w": 12,
-        "h": 8
+        "h": 7
       },
       "targets": [
         {
           "expr": "histogram_quantile(0.95, sum by (le) (rate(parity_inter_token_seconds_bucket[1m])))",
           "refId": "A",
-          "format": "time_series"
+          "format": "time_series",
+          "legendFormat": "gap p95"
         }
       ]
     },
@@ -135,15 +142,16 @@
       "type": "timeseries",
       "gridPos": {
         "x": 12,
-        "y": 24,
+        "y": 21,
         "w": 12,
-        "h": 8
+        "h": 7
       },
       "targets": [
         {
           "expr": "sum by (result) (parity_upstream_aborts_total)",
           "refId": "A",
-          "format": "time_series"
+          "format": "time_series",
+          "legendFormat": "{{result}}"
         }
       ]
     },
@@ -153,17 +161,45 @@
       "type": "timeseries",
       "gridPos": {
         "x": 0,
-        "y": 32,
+        "y": 28,
         "w": 12,
-        "h": 8
+        "h": 7
       },
       "targets": [
         {
           "expr": "sum by (kind) (parity_continuity_violations_total)",
           "refId": "A",
-          "format": "time_series"
+          "format": "time_series",
+          "legendFormat": "{{kind}}"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "title": "Resume gap distribution (seconds)",
+      "type": "heatmap",
+      "gridPos": {
+        "x": 12,
+        "y": 28,
+        "w": 12,
+        "h": 7
+      },
+      "options": {
+        "calculate": false
+      },
+      "targets": [
+        {
+          "expr": "sum by (le) (rate(parity_time_to_resume_seconds_bucket[1m]))",
+          "format": "heatmap",
+          "legendFormat": "{{le}}",
+          "refId": "A"
         }
       ]
     }
-  ]
+  ],
+  "uid": "parity",
+  "time": {
+    "from": "now-2m",
+    "to": "now"
+  }
 }
