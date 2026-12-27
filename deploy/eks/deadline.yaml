@@ -1,0 +1,89 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Independent time limit for the disposable Parity CPU experiment in us-east-2
+Parameters:
+  AlarmAt:
+    Type: String
+  NodesAt:
+    Type: String
+  ClusterAt:
+    Type: String
+Resources:
+  Group:
+    Type: AWS::Scheduler::ScheduleGroup
+    Properties:
+      Name: parity-e4-cpu
+  Execution:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: scheduler.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+                aws:SourceArn: !GetAtt Group.Arn
+      Policies:
+        - PolicyName: retire-parity-e4-cpu
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: eks:DeleteNodegroup
+                Resource: !Sub 'arn:aws:eks:us-east-2:${AWS::AccountId}:nodegroup/parity-e4-cpu/workers/*'
+              - Effect: Allow
+                Action: eks:DeleteCluster
+                Resource: !Sub 'arn:aws:eks:us-east-2:${AWS::AccountId}:cluster/parity-e4-cpu'
+              - Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    cloudwatch:namespace: Parity/E4
+  Alarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: parity-e4-cpu-age
+      AlarmDescription: CPU experiment has reached the teardown warning deadline
+      Namespace: Parity/E4
+      MetricName: DeadlineReached
+      Statistic: Maximum
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      EvaluationPeriods: 1
+      Period: 300
+      TreatMissingData: notBreaching
+  Marker:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      GroupName: !Ref Group
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      ScheduleExpression: !Sub 'at(${AlarmAt})'
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:cloudwatch:putMetricData
+        RoleArn: !GetAtt Execution.Arn
+        Input: '{"Namespace":"Parity/E4","MetricData":[{"MetricName":"DeadlineReached","Value":1}]}'
+  RetireWorkers:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      GroupName: !Ref Group
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      ScheduleExpression: !Sub 'at(${NodesAt})'
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:eks:deleteNodegroup
+        RoleArn: !GetAtt Execution.Arn
+        Input: '{"ClusterName":"parity-e4-cpu","NodegroupName":"workers"}'
+        RetryPolicy: {MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 15}
+  RetireCluster:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      GroupName: !Ref Group
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      ScheduleExpression: !Sub 'at(${ClusterAt})'
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:eks:deleteCluster
+        RoleArn: !GetAtt Execution.Arn
+        Input: '{"Name":"parity-e4-cpu"}'
+        RetryPolicy: {MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 15}

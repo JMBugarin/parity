@@ -1,0 +1,5 @@
+{"deployment": "detsim", "repeat": 1, "rollout_s": 1.7225896250001824, "attempted": 49, "completed": 49, "resumed": 0, "errors": []}
+{"deployment": "detsim", "repeat": 2, "rollout_s": 1.6234044169996196, "attempted": 48, "completed": 46, "resumed": 0, "errors": [[36, "HTTP Error 502: Bad Gateway"], [37, "HTTP Error 502: Bad Gateway"]]}
+{"deployment": "parity-gateway", "repeat": 1, "rollout_s": 1.8693649169999844, "attempted": 48, "completed": 48, "resumed": 0, "errors": []}
+{"deployment": "parity-gateway", "repeat": 2, "rollout_s": 3.089797708998958, "attempted": 54, "completed": 54, "resumed": 0, "errors": []}
+{"deployment": "parity-gateway", "repeat": 3, "rollout_s": 2.5087815839997347, "attempted": 51, "completed": 51, "resumed": 0, "errors": []}

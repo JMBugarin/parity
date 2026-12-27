@@ -1,0 +1,28 @@
+apiVersion: eksctl.io/v1alpha5
+kind: ClusterConfig
+metadata:
+  name: parity-e4-cpu
+  region: us-east-2
+  version: "1.36"
+  tags:
+    project: parity
+availabilityZones: [us-east-2a, us-east-2b]
+vpc:
+  nat:
+    gateway: Disable
+  clusterEndpoints:
+    privateAccess: true
+    publicAccess: true
+  publicAccessCIDRs: ["192.0.2.1/32"]
+managedNodeGroups:
+  - name: workers
+    instanceType: t3.medium
+    desiredCapacity: 2
+    minSize: 2
+    maxSize: 2
+    volumeSize: 20
+    volumeType: gp3
+    disableIMDSv1: true
+    privateNetworking: false
+    tags:
+      project: parity
