@@ -3,6 +3,7 @@ package gateway_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -123,7 +124,7 @@ func TestFailoverFaults(t *testing.T) {
 		"1:abort@99",
 		"1:stall@40/1s",
 		"1:die@30;2:die@60",
-		"1:holdback,die@77",
+		"1:holdback,eof@77",
 		"*:chunk=3;1:die@41",
 		"1:die@1",
 		"1:die@199",
@@ -145,25 +146,33 @@ func TestStopStringAcrossSplice(t *testing.T) {
 	c := cluster(t)
 	base := call{content: "stop strings", maxTokens: 120, stream: true, ignoreEOS: true}
 	ref, _ := expected(c, base)
-	// A stop string made of the end of token 30's text and the start of
-	// token 31's, so it straddles the splice after token 30.
-	stop := ""
+	// A TCP reset may discard queued bytes. Use an orderly early EOF here
+	// so the chosen stop string really crosses the observed boundary.
+	var stop string
+	var boundary int
 	var pieces []string
 	ds := detsim.NewDecodeStream(c.Engines[0].Vocab, c.Engines[0].Vocab.ChatPrompt([]detsim.Message{{Role: "user", Content: base.content}}), true, false)
 	for _, id := range ref.IDs {
 		pieces = append(pieces, ds.Step(id))
 	}
 	for i := 30; i < len(pieces)-1 && stop == ""; i++ {
-		if len(pieces[i]) >= 2 && len(pieces[i+1]) >= 2 {
-			stop = pieces[i][len(pieces[i])-2:] + pieces[i+1][:2]
+		left, right := []rune(pieces[i]), []rune(pieces[i+1])
+		if len(left) >= 2 && len(right) >= 2 {
+			candidate := string(left[len(left)-2:]) + string(right[:2])
+			if strings.Count(strings.Join(pieces, ""), candidate) == 1 {
+				stop, boundary = candidate, i+1
+			}
 		}
 	}
 	if stop == "" {
-		t.Skip("no suitable stop string")
+		t.Fatal("no unique cross-token stop string")
 	}
 	base.stop = []string{stop}
-	base.fault = "1:die@31"
+	base.fault = fmt.Sprintf("1:eof@%d", boundary)
 	got := checkAgainstReference(t, c, base)
+	if len(got.Notes) != 1 || !strings.HasSuffix(got.Notes[0], fmt.Sprintf(" at=%d", boundary)) {
+		t.Fatalf("wrong splice boundary: %v", got.Notes)
+	}
 	if got.Finish != "stop" || got.StopReason != stop {
 		t.Fatalf("finish %q stop_reason %v", got.Finish, got.StopReason)
 	}
