@@ -1,0 +1,32 @@
+resources:
+  - ../local
+  - availability.yaml
+configMapGenerator:
+  - name: parity-client
+    files:
+      - client.py
+patches:
+  - target:
+      kind: Deployment
+    patch: |-
+      - op: add
+        path: /spec/strategy
+        value:
+          type: RollingUpdate
+          rollingUpdate: {maxSurge: 1, maxUnavailable: 0}
+      - op: replace
+        path: /spec/replicas
+        value: 2
+      - op: add
+        path: /spec/template/spec/containers/0/lifecycle
+        value: {preStop: {sleep: {seconds: 2}}}
+  - target: {kind: Deployment, name: parity-gateway}
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/args
+        value: ["--replicas-dns=detsim:8000", "--shutdown-delay=3s", "--shutdown-grace=20s"]
+  - target: {kind: Deployment, name: detsim}
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/args
+        value: ["--itl=12ms", "--sigterm=drain", "--drain-timeout=20s"]

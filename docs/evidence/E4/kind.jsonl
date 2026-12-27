@@ -1,0 +1,6 @@
+{"deployment": "detsim", "repeat": 1, "rollout_s": 0.2596899999998641, "attempted": 43, "completed": 43, "resumed": 0, "errors": []}
+{"deployment": "detsim", "repeat": 2, "rollout_s": 0.268402708999929, "attempted": 43, "completed": 43, "resumed": 0, "errors": []}
+{"deployment": "detsim", "repeat": 3, "rollout_s": 0.27817633300037414, "attempted": 43, "completed": 43, "resumed": 0, "errors": []}
+{"deployment": "parity-gateway", "repeat": 1, "rollout_s": 0.29917062500044267, "attempted": 42, "completed": 42, "resumed": 0, "errors": []}
+{"deployment": "parity-gateway", "repeat": 2, "rollout_s": 0.2882394159996693, "attempted": 43, "completed": 43, "resumed": 0, "errors": []}
+{"deployment": "parity-gateway", "repeat": 3, "rollout_s": 0.27863070799958223, "attempted": 42, "completed": 42, "resumed": 0, "errors": []}
