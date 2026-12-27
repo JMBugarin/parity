@@ -1,7 +1,7 @@
 name: ci
 on:
   push:
-    branches: [main]
+    branches: [main, test/continuity-e1]
   pull_request:
 permissions:
   contents: read
@@ -27,17 +27,37 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Compare 10,000 seeded streams with uninterrupted generation
-        run: go test -tags parity_e1 ./internal/gateway -run '^TestSchedules$' -count=1 -timeout 12m
+        shell: bash
+        run: |
+          go test -v -tags parity_e1 ./internal/gateway -run '^TestSchedules$' -count=1 -timeout 12m | tee schedules.log
+          grep -q '^--- PASS: TestSchedules ' schedules.log
       - name: Verify checker sensitivity
-        run: scripts/mutations.sh
+        shell: bash
+        run: scripts/mutations.sh | tee mutations.log
       - uses: helm/kind-action@v1
         with:
           cluster_name: parity-demo
       - name: Interrupt an active replica
+        shell: bash
         run: |
           scripts/local.sh
           kubectl --context kind-parity-demo port-forward deployment/parity-gateway 18080:8080 &
           forward=$!
           trap 'kill "$forward"' EXIT
           curl --retry 15 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:18080/ready
-          python3 scripts/demo.py parity-demo
+          for attempt in 1 2 3; do
+            kubectl --context kind-parity-demo rollout status deployment/detsim --timeout=120s
+            python3 scripts/demo.py parity-demo | tee -a interruptions.log
+          done
+      - name: Publish continuity evidence
+        if: always()
+        run: |
+          {
+            echo "## E1 · $GITHUB_SHA"
+            echo 'Seed 27 · 10,000 schedules · seven mutations · three pod interruptions'
+            echo '```'
+            for log in schedules.log mutations.log interruptions.log; do
+              if test -f "$log"; then tail -n 15 "$log"; else echo "$log unavailable"; fi
+            done
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
