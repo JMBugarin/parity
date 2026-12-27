@@ -1,0 +1,76 @@
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: detsim
+spec:
+  clusterIP: None
+  selector: {app: detsim}
+  ports:
+    - port: 8000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: detsim
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: detsim}
+  template:
+    metadata:
+      labels: {app: detsim}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: detsim
+          image: parity:local
+          imagePullPolicy: Never
+          command: ["/detsim"]
+          args: ["--itl=12ms", "--sigterm=exit"]
+          securityContext:
+            runAsNonRoot: true
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+          readinessProbe:
+            httpGet: {path: /health, port: 8000}
+            periodSeconds: 2
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: parity-gateway
+spec:
+  clusterIP: None
+  selector: {app: parity-gateway}
+  ports:
+    - port: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: parity-gateway
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: parity-gateway}
+  template:
+    metadata:
+      labels: {app: parity-gateway}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: parity-gateway
+          image: parity:local
+          imagePullPolicy: Never
+          command: ["/parity-gateway"]
+          args: ["--replicas-dns=detsim:8000", "--forward-header-prefixes=X-Detsim-"]
+          securityContext:
+            runAsNonRoot: true
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+          readinessProbe:
+            httpGet: {path: /ready, port: 8080}
+            periodSeconds: 2

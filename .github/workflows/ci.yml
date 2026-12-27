@@ -18,3 +18,26 @@ jobs:
       - run: go test -race ./...
       - run: go test ./internal/sse -run '^$' -fuzz FuzzReader -fuzztime 20s
       - run: go build ./...
+  continuity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Compare 10,000 seeded streams with uninterrupted generation
+        run: go test -tags parity_e1 ./internal/gateway -run '^TestSchedules$' -count=1 -timeout 12m
+      - name: Verify checker sensitivity
+        run: scripts/mutations.sh
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: parity-demo
+      - name: Interrupt an active replica
+        run: |
+          scripts/local.sh
+          kubectl --context kind-parity-demo port-forward deployment/parity-gateway 18080:8080 &
+          forward=$!
+          trap 'kill "$forward"' EXIT
+          curl --retry 15 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:18080/ready
+          python3 scripts/demo.py parity-demo
