@@ -10,7 +10,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-	"unicode/utf8"
 
 	"go.uber.org/goleak"
 
@@ -190,31 +189,32 @@ func TestStopStringAcrossSplice(t *testing.T) {
 	c := cluster(t)
 	base := call{content: "stop strings", maxTokens: 120, stream: true, ignoreEOS: true}
 	ref, _ := expected(c, base)
-	// A stop string made of the end of one token and the start of
-	// the next, with its first match across the actual cut.
-	cut := 0
-	stop := ""
+	// A TCP reset may discard queued bytes. Use an orderly early EOF here
+	// so the chosen stop string really crosses the observed boundary.
+	var stop string
+	var boundary int
 	var pieces []string
 	ds := detsim.NewDecodeStream(c.Engines[0].Vocab, c.Engines[0].Vocab.ChatPrompt([]detsim.Message{{Role: "user", Content: base.content}}), true, false)
 	for _, id := range ref.IDs {
 		pieces = append(pieces, ds.Step(id))
 	}
 	for i := 30; i < len(pieces)-1 && stop == ""; i++ {
-		if len(pieces[i]) >= 2 && len(pieces[i+1]) >= 2 {
-			candidate := pieces[i][len(pieces[i])-2:] + pieces[i+1][:2]
-			if utf8.ValidString(candidate) && !strings.Contains(strings.Join(pieces[:i+1], ""), candidate) {
-				stop, cut = candidate, i+1
+		left, right := []rune(pieces[i]), []rune(pieces[i+1])
+		if len(left) >= 2 && len(right) >= 2 {
+			candidate := string(left[len(left)-2:]) + string(right[:2])
+			if strings.Count(strings.Join(pieces, ""), candidate) == 1 {
+				stop, boundary = candidate, i+1
 			}
 		}
 	}
 	if stop == "" {
-		t.Fatal("no suitable stop string")
+		t.Fatal("no unique cross-token stop string")
 	}
 	base.stop = []string{stop}
-	base.fault = fmt.Sprintf("1:die@%d", cut)
+	base.fault = fmt.Sprintf("1:eof@%d", boundary)
 	got := checkAgainstReference(t, c, base)
-	if len(got.Usage.Parity.Attempts) != 2 || got.Usage.Parity.Attempts[1].StartAt != cut {
-		t.Fatal(got.Usage.Parity)
+	if len(got.Notes) != 1 || !strings.HasSuffix(got.Notes[0], fmt.Sprintf(" at=%d", boundary)) {
+		t.Fatalf("wrong splice boundary: %v", got.Notes)
 	}
 	if got.Finish != "stop" || got.StopReason != stop {
 		t.Fatalf("finish %q stop_reason %v", got.Finish, got.StopReason)
