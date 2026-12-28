@@ -25,10 +25,26 @@ type schedule struct {
 	kind   string
 	call   call
 	refuse bool     // Refuse one /detokenize call.
+	starts []int    // The token at which each attempt must start.
 	ends   []string // How each attempt must end.
+	pieces []string // The text of each token of the uninterrupted answer.
 }
 
 var kinds = []string{"die", "cut", "eof", "err", "abort", "5xx", "die twice", "holdback", "chunk", "drip"}
+
+// committed is how many tokens the client has after an attempt that sent the
+// tokens from start to end, size tokens per event. Tokens in events without text
+// at the end do not count.
+func committed(texts []string, start, end, size int) int {
+	for end > start {
+		event := start + (end-start-1)/size*size
+		if strings.Join(texts[event:end], "") != "" {
+			break
+		}
+		end = event
+	}
+	return end
+}
 
 func schedules(v *detsim.Vocab, m *detsim.Model, n int) []schedule {
 	r := rand.New(rand.NewSource(27))
@@ -41,6 +57,7 @@ func schedules(v *detsim.Vocab, m *detsim.Model, n int) []schedule {
 			s.kind = "stall"
 		}
 		fault := fmt.Sprintf("1:die@%d", at)
+		second := 0
 		switch s.kind {
 		case "cut":
 			fault = fmt.Sprintf("1:cut@%d", at)
@@ -54,7 +71,8 @@ func schedules(v *detsim.Vocab, m *detsim.Model, n int) []schedule {
 			fault, s.ends[0] = "1:5xx", "5xx"
 		case "die twice":
 			at = 1 + r.Intn(length-2)
-			fault = fmt.Sprintf("1:die@%d;2:die@%d", at, r.Intn(length-at))
+			second = r.Intn(length - at)
+			fault = fmt.Sprintf("1:die@%d;2:die@%d", at, second)
 			s.ends = []string{"reset", "reset", "length"}
 		case "holdback":
 			fault = fmt.Sprintf("1:holdback,die@%d", at)
@@ -67,21 +85,32 @@ func schedules(v *detsim.Vocab, m *detsim.Model, n int) []schedule {
 		}
 		s.call = call{content: fmt.Sprintf("fox 🦊 日本 %d", i), maxTokens: length, stream: true, ignoreEOS: true, fault: fault}
 
-		// The text on both sides of the first fault.
 		prompt := v.ChatPrompt([]detsim.Message{{Role: "user", Content: s.call.content}})
 		ids, _ := m.Run(prompt, length, detsim.Sampling{IgnoreEOS: true})
 		ds := detsim.NewDecodeStream(v, prompt, true, false)
-		var before, after string
-		for j, id := range ids {
-			if j < at {
-				before += ds.Step(id)
-			} else {
-				after += ds.Step(id)
-			}
+		for _, id := range ids {
+			s.pieces = append(s.pieces, ds.Step(id))
 		}
+		cut := committed(s.pieces, 0, at, 1)
 		switch s.kind {
-		case "die", "cut", "eof", "err", "abort", "5xx", "drip", "stall":
-			// One token per event, so the reference shows where a stop string ends.
+		case "5xx":
+			cut = 0
+		case "chunk":
+			cut = committed(s.pieces, 0, at, 3)
+		case "holdback":
+			// Each event has the text of the token before it.
+			cut = committed(append([]string{""}, s.pieces...), 0, at, 1)
+		}
+		s.starts = []int{0, cut}
+		if s.kind == "die twice" {
+			s.starts = append(s.starts, committed(s.pieces, cut, cut+second, 1))
+		}
+
+		before, after := strings.Join(s.pieces[:at], ""), strings.Join(s.pieces[at:], "")
+		switch s.kind {
+		case "die", "cut", "eof", "err", "abort", "drip", "stall":
+			// One token per event, so the reference shows where a stop string ends. A
+			// 503 sends no token, so a stop string cannot cross it.
 			if left, right := []rune(before), []rune(after); i%7 == 3 && len(left) > 1 && len(right) > 1 {
 				stop := string(left[len(left)-2:]) + string(right[:2])
 				if strings.Index(before+after, stop) == len(before)-len(string(left[len(left)-2:])) {
@@ -93,7 +122,7 @@ func schedules(v *detsim.Vocab, m *detsim.Model, n int) []schedule {
 		case "eof", "err", "abort":
 			// Every token arrives, so there is a resume point to check.
 			if i%11 == 5 && before != "" {
-				s.refuse, s.ends = true, slices.Insert(s.ends, 1, "verify")
+				s.refuse, s.starts, s.ends = true, append(s.starts, cut), slices.Insert(s.ends, 1, "verify")
 			}
 		}
 		out[i] = s
@@ -142,10 +171,11 @@ func TestSchedules(t *testing.T) {
 						refuse.Store(1)
 					}
 					got, vs := compare(t, c, s.call)
+					var starts []int
 					var ends []string
 					if got.Usage != nil && got.Usage.Parity != nil {
 						for _, a := range got.Usage.Parity.Attempts {
-							ends = append(ends, a.End)
+							starts, ends = append(starts, a.StartAt), append(ends, a.End)
 						}
 					}
 					mu.Lock()
@@ -163,8 +193,14 @@ func TestSchedules(t *testing.T) {
 					if len(vs) > 0 {
 						t.Fatalf("schedule %d, fault %q, stop %q: %v\nnotes %v\nusage %+v", i, s.call.fault, s.call.stop, vs, got.Notes, got.Usage)
 					}
-					if !slices.Equal(ends, s.ends) {
-						t.Fatalf("schedule %d, fault %q: attempts ended with %q, want %q", i, s.call.fault, ends, s.ends)
+					if !slices.Equal(ends, s.ends) || !slices.Equal(starts, s.starts) {
+						t.Fatalf("schedule %d, fault %q: attempts started at %d and ended with %q, want %d and %q", i, s.call.fault, starts, ends, s.starts, s.ends)
+					}
+					if s.call.stop != nil {
+						stop, left := s.call.stop[0], len(strings.Join(s.pieces[:starts[1]], ""))
+						if from := strings.Index(strings.Join(s.pieces, ""), stop); left <= from || left >= from+len(stop) {
+							t.Fatalf("schedule %d, fault %q: the first attempt gave %d tokens, so the stop string %q is on one side of the cut", i, s.call.fault, starts[1], stop)
+						}
 					}
 				}
 				mu.Lock()
