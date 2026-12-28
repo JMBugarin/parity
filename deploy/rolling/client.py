@@ -108,7 +108,7 @@ def main(mode, rate):
         ended = row.get("end", row["deadline"])
         out.append([row["planned"], row["start"] - origin, ended - origin,
                     max(row["pause"], ended - row["last"]), row["failovers"], row["error"]])
-    print(json.dumps(out), flush=True)
+    print(json.dumps(dict(expected=end * rate // SECOND, requests=out)), flush=True)
 
 
 if __name__ == "__main__":

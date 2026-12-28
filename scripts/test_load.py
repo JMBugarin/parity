@@ -201,7 +201,9 @@ class RollingTests(LocalTests):
             client.main(mode, rolling.RATE)
         ready, rows = out.getvalue().splitlines()
         self.assertRegex(ready, r"^ready \d")
-        return json.loads(rows)
+        result = json.loads(rows)
+        self.assertEqual(result["expected"], 18)
+        return result["requests"]
 
     def test_both_modes_give_the_answer_of_the_model(self):
         *_, splice, passthrough = self.start([], ["--mode=splice"], ["--mode=passthrough"])
@@ -209,7 +211,7 @@ class RollingTests(LocalTests):
             with self.subTest(mode):
                 rows = self.load(url, mode)
                 self.assertEqual([row[4:] for row in rows], [[0, None]] * 18)
-                rolling.check(dict(action="restart", requests=rows, events=[dict(at=0.6, event="ready")]))
+                rolling.check(dict(action="restart", expected=18, requests=rows, events=[dict(at=0.6, event="ready")]))
 
     def test_each_request_has_a_row(self):
         """The first stream trickles, the second gets an error and the others stop after a token."""
@@ -279,7 +281,7 @@ class RollingTests(LocalTests):
             events = list(rolling.double_kill("detsim"))
         self.assertEqual([c[-2:] for c in commands if c[0] == "sh"], [("7", "8")])
         self.assertEqual(events, [dict(event="SIGKILL", pods=["a", "b"], before=100.5, after=100.75),
-                                  dict(event="ready", started=[101.123456, 102.5])])
+                                  dict(event="ready", started={"a": 101.123456, "b": 102.5})])
 
     def test_failures(self):
         """The document names only the errors that a cell recorded."""
@@ -294,13 +296,27 @@ class RollingTests(LocalTests):
         self.assertEqual(text('HTTP 502: Post "http://10.0.0.70:8000/"'),
                          "1 with `HTTP 502`. The EKS session below had the same error.")
 
+    def test_missing_evidence(self):
+        kill = dict(at=5, event="SIGKILL", pods=["a", "b"], before=100.0, after=100.01)
+        ready = dict(at=7, event="ready", started={"a": 101.1, "b": 101.2})
+        requests = [[i * 62500000, i * 62500000, 0, 0, 0, None] for i in range(192)]
+        row = dict(action="double_kill", events=[kill, ready], requests=requests, expected=192)
+        for starts in ({"a": 101.1}, {"a": 101.1, "c": 101.2}):
+            with self.subTest(starts), self.assertRaisesRegex(ValueError, "restart"):
+                rolling.check({**row, "events": [kill, dict(ready, started=starts)]})
+        with self.assertRaisesRegex(ValueError, "missing"):
+            rolling.check({**row, "requests": requests[:-1]})
+
     def test_report(self):
         slot = 62_500_000
         good = [[i * slot, i * slot + 1000, i * slot + 10**9, 12_510_000, i < 2, None] for i in range(400)]
         kill = dict(at=5, event="SIGKILL", pods=["a", "b"], before=100.0, after=100.01)
-        ready = dict(at=7, event="ready", started=[101.1, 101.2])
-        rows = [dict(action=action, deployment=app, mode=mode, engine_pre_stop_s=pre_stop, requests=good,
-                     events=[kill, ready] if action == "double_kill" else [dict(at=20, event="old pods gone")])
+        ready = dict(at=7, event="ready", started={"a": 101.1, "b": 101.2})
+        rows = [dict(action=action, deployment=app, mode=mode, engine_pre_stop_s=pre_stop, requests=good, expected=400,
+                     events=[kill, ready] if action == "double_kill" else
+                     [dict(kill, pods=["a"]), dict(ready, started={"a": 101.1}),
+                      dict(kill, pods=["b"], before=108, after=108.1), dict(ready, started={"b": 109})]
+                     if action == "kill" else [dict(at=20, event="old pods gone")])
                 for action, app, mode, pre_stop, repeats in rolling.RUNS for _ in range(repeats)]
 
         def report(rows):
@@ -319,8 +335,10 @@ class RollingTests(LocalTests):
 
         with self.assertRaisesRegex(ValueError, "missing run"):
             report(rows[1:])
+        with self.assertRaisesRegex(ValueError, "the load ended too early"):
+            report([{**rows[0], "expected": 320, "requests": good[:320]}, *rows[1:]])
         for reason, requests in (
-            ("the load ended too early", good[:320]),
+            ("a planned request is missing", good[:320]),
             ("a planned request is missing", good[:80] + good[160:]),
             ("a request started 5000 ms late",  # The client stops from second 5 to 10.
              [[p, max(s, 10**10) if 80 <= p / slot < 160 else s, *more] for p, s, *more in good]),
@@ -333,11 +351,11 @@ class RollingTests(LocalTests):
         for reason, events in (
             ("not two engines killed within 2 s", [
                 {**kill, "pods": ["a"]}, ready, dict(at=8.1, event="SIGKILL", pods=["b"], before=103.1, after=103.2),
-                dict(at=10, event="ready", started=[104.0])]),
+                dict(at=10, event="ready", started={"b": 104.0})]),
             ("not two engines killed within 2 s", [{**kill, "pods": ["a", "a"]}, ready]),
             ("the gateway can know the first engine again", [
                 {**kill, "pods": ["a"]}, ready, dict(at=6.5, event="SIGKILL", pods=["b"], before=101.4, after=101.5),
-                dict(at=8, event="ready", started=[102.0])]),
+                dict(at=8, event="ready", started={"b": 102.0})]),
         ):
             with self.subTest(events=events), self.assertRaisesRegex(ValueError, reason):
                 report([*rows[:at], {**rows[at], "events": events}, *rows[at + 1:]])

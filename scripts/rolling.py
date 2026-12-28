@@ -92,7 +92,8 @@ def kill(app, together=False):
     names = list(pods(app))
     for victims in [names] if together else [[name] for name in names]:
         def states():
-            return [pod["status"]["containerStatuses"][0] for name, pod in pods(app).items() if name in victims]
+            current = pods(app)
+            return [current[name]["status"]["containerStatuses"][0] for name in victims]
 
         pids = [str(int(inspect(state, ".info.pid"))) for state in states()]
         before, after = on_node("sh", "-ec", 'date +%s.%N; kill -9 "$@"; date +%s.%N', "-", *pids)
@@ -100,7 +101,7 @@ def kill(app, together=False):
         while not all(state["ready"] and state["restartCount"] for state in states()):
             time.sleep(0.2)
         started = [datetime.fromisoformat(inspect(state, ".status.startedAt")) for state in states()]
-        yield dict(event="ready", started=[t.timestamp() for t in started])
+        yield dict(event="ready", started=dict(zip(victims, (t.timestamp() for t in started), strict=True)))
         if not together:
             time.sleep(7)
 
@@ -122,14 +123,14 @@ def under_load(action, app, mode):
         output, _ = client.communicate("complete\n", timeout=60)
         if client.returncode:
             raise RuntimeError("load client failed")
-    return dict(events=events, requests=json.loads(output))
+    return dict(events=events, **json.loads(output))
 
 
 def check(row):
     """Refuse a run with a hole in the load, or with another interruption than its name says.
     See client.py for the fields of a request."""
     starts = [request[:2] for request in row["requests"]]
-    if [planned for planned, _ in starts] != [i * 10**9 // RATE for i in range(len(starts))]:
+    if [planned for planned, _ in starts] != [i * 10**9 // RATE for i in range(row["expected"])]:
         raise ValueError("a planned request is missing")
     late = max(start - planned for planned, start in starts)
     if late > 0.25e9:
@@ -141,8 +142,24 @@ def check(row):
         first, last = min(e["before"] for e in kills), max(e["after"] for e in kills)
         if len({name for e in kills for name in e["pods"]}) != 2 or last - first > 2:
             raise ValueError(f"not two engines killed within 2 s, but {kills}")
-        if min(t for e in row["events"] for t in e.get("started", ())) <= last:
+        if any(t <= last for e in row["events"] if isinstance(e.get("started"), dict) for t in e["started"].values()):
             raise ValueError("the gateway can know the first engine again")
+    if row["action"] in ("kill", "double_kill"):
+        events = row["events"]
+        count = 2 if row["action"] == "double_kill" else 1
+        if len(events) != 4 // count:
+            raise ValueError("missing restart event")
+        victims = set()
+        for kill, ready in zip(events[::2], events[1::2]):
+            names = set(kill["pods"])
+            if len(names) != count or len(kill["pods"]) != count or names & victims:
+                raise ValueError("not two engines killed within 2 s" if count == 2 else "wrong victims")
+            victims.update(names)
+            if (kill["event"] != "SIGKILL" or ready["event"] != "ready"
+                    or not isinstance(ready.get("started"), dict) or ready["started"].keys() != names):
+                raise ValueError("missing or unexpected restart")
+            if kill["before"] > kill["after"] or min(ready["started"].values()) <= kill["after"]:
+                raise ValueError("invalid restart time")
 
 
 def configure(mode, pre_stop):
@@ -216,7 +233,14 @@ def failures(result):
 
 def cells(path):
     """Check each run and add up the cells of RUNS that the file has."""
-    _, *rows = map(json.loads, Path(path).read_text().splitlines())
+    first, *rows = map(json.loads, Path(path).read_text().splitlines())
+    # Pre-instrumentation archive only. New acquisitions require named restarts and the client count.
+    if first.get("commit") == "15410d2f1086f28849bf33a45946b37f60ac0780":
+        for row in rows:
+            row["expected"] = len(row["requests"])
+            for kill, ready in zip(row["events"][::2], row["events"][1::2]):
+                if "started" in ready:
+                    ready["started"] = dict(zip(kill["pods"], ready["started"], strict=True))
     out = {}
     for *cell, repeats in RUNS:
         runs = [r for r in rows if [r["action"], r["deployment"], r["mode"], r["engine_pre_stop_s"]] == cell]
