@@ -133,6 +133,7 @@ func main() {
 		DefaultMaxTokens: *maxTokens,
 		ForwardPrefixes:  prefixes,
 		RequestTimeout:   *reqTimeout,
+		RenderRetries:    *maxRetries,
 	}, engine, pool, up, metrics, tracer, log)
 
 	srv := &http.Server{Addr: *addr, Handler: gw, ReadHeaderTimeout: 10 * time.Second}
