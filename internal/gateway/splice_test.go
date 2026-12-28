@@ -459,6 +459,36 @@ func TestStopStringsCountAfterMinTokens(t *testing.T) {
 	}
 }
 
+// With include_stop_str_in_output, vLLM also sends the text of a stop token.
+func TestStopTokenWithText(t *testing.T) {
+	got := ask(serve(t, Config{}, splice.Config{MaxSplices: 1, VerifySplice: true}, replica{
+		rendered: `{"token_ids":[1],"sampling_params":{"max_tokens":9,"stop_token_ids":[5],"include_stop_str_in_output":true}}`,
+		generate: func(w http.ResponseWriter, r *http.Request) {
+			if firstAttempt(r) {
+				sendChunk(w, []int{2, 3}, "b", "")
+				return
+			}
+			var in struct {
+				SamplingParams struct {
+					Include bool `json:"include_stop_str_in_output"`
+				} `json:"sampling_params"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			text := "Pb🦊"
+			if in.SamplingParams.Include {
+				text += "."
+			}
+			sendChunk(w, []int{4, 5}, text, "stop")
+		},
+		detokenize: func(ids []int) string {
+			return map[int]string{1: "P", 3: "Pb\uFFFD", 4: "Pb🦊", 5: "Pb🦊."}[len(ids)]
+		},
+	}))
+	if vs := checker.Check(got, &checker.Expected{Text: "b🦊.", IDs: []int{2, 3, 4, 5}, Finish: "stop"}, "", true); len(vs) > 0 {
+		t.Fatal(vs)
+	}
+}
+
 // The last token of such an answer has text, unlike a stop token.
 func TestRepetitionEndsTheAnswer(t *testing.T) {
 	got := ask(serve(t, Config{}, splice.Config{MaxSplices: 1, VerifySplice: true}, replica{

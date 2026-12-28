@@ -68,7 +68,7 @@ The new replica's own text is wrong at first, in a way that depends on its detok
 - the whole prompt and then the decoded text,
 - the decoded text without its first characters, at most as many as the prompt has after the text already sent.
 
-The decode stops at the last token that ends a character, and it leaves out the stop token, because vLLM sends neither.
+The decode stops at the last token that ends a character, and it leaves out the stop token unless the request has `include_stop_str_in_output`, because vLLM sends neither.
 
 When a character repeats, several of these can fit, for example one 🦊 out of two. The gateway then sends what all of them share, and the next chunk or the finish decides. Once the replica's place is clear, its text is used as it is. An attempt whose text fits none of these fails, and so does one that finishes with text missing.
 

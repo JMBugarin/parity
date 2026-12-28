@@ -972,8 +972,8 @@ func (s *session) repairCut(a *attempt, ids []int, text, finish string) (string,
 	c.raw += text
 	final := ended(finish)
 	all := slices.Concat(s.committed, s.tentative, ids)
-	if finish == "stop" {
-		all = all[:len(all)-1] // vLLM does not send the text of a stop token.
+	if finish == "stop" && !s.req.IncludeStop {
+		all = all[:len(all)-1] // vLLM does not send the text of the stop token.
 	}
 	decoded, err := s.wholeText(a, all)
 	if err != nil {
