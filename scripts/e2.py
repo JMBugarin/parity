@@ -8,9 +8,13 @@ import time
 import urllib.request
 from pathlib import Path
 
+from evidence import header
+
 GATEWAY = "http://127.0.0.1:18200"
 ENGINES = {"a": "http://127.0.0.1:18201", "b": "http://127.0.0.1:18202"}
 SIZES = (256, 512, 1024, 2048, 4096, 8192)
+REPETITIONS = 20
+VERSIONS = {"detsim": "detsim of this commit", "sim": "llm-d-inference-sim 6cc170f (v1.0.2)"}
 
 
 def post(url, body, headers=None):
@@ -89,39 +93,58 @@ def sample(engine, size, rep, warm):
                 reprefill=b["reprefill_tokens"], gap_ms=gap, target=dest)
 
 
-def report(rows):
-    for warm in (False, True):
-        points = []
-        for size in SIZES:
-            cell = [r for r in rows if r["size"] == size and r["warm"] == warm]
-            gaps = sorted(r["gap_ms"] for r in cell)
-            if len(gaps) != 20 or {r["repetition"] for r in cell} != set(range(20)):
-                raise ValueError("Incomplete or duplicate cell")
-            points.append((statistics.mean(r["reprefill"] for r in cell), statistics.median(gaps)))
-            print(size, "warm" if warm else "cold", round(points[-1][1], 3),
-                  round(gaps[math.ceil(.95 * len(gaps)) - 1], 3))
-        print("slope (us/token)", round(statistics.linear_regression(*zip(*points)).slope * 1000, 3))
+def report(folder):
+    """The table and the slopes of docs/e2.md."""
+    cells, slopes = {size: [] for size in SIZES}, []
+    for engine in ("detsim", "sim"):
+        lines = (folder / (engine + ".jsonl")).read_text().splitlines()[1:]
+        rows = [json.loads(line) for line in lines]
+        for warm in (False, True):
+            points = []
+            for size in SIZES:
+                cell = [r for r in rows if r["size"] == size and r["warm"] == warm]
+                if (sorted(r["repetition"] for r in cell) != list(range(REPETITIONS))
+                        or any("error" in r for r in cell)):
+                    raise ValueError(f"{engine} {size}: incomplete cell, duplicate or failed request")
+                gaps = sorted(r["gap_ms"] for r in cell)
+                points.append((statistics.mean(r["reprefill"] for r in cell), statistics.median(gaps)))
+                p95 = gaps[math.ceil(.95 * len(gaps)) - 1]
+                cells[size].append(f"{points[-1][1]:.2f} / {p95:.2f}")
+            slope = statistics.linear_regression(*zip(*points)).slope * 1000
+            slopes.append(f"{engine} {'warm' if warm else 'cold'} slope: {slope:.3f} us/token")
+    return [f"| {size:,} | {' | '.join(cells[size])} |" for size in SIZES] + slopes
+
+
+def measure(engine, path):
+    # llm-d registers cache counters only after its first generation.
+    for base in ENGINES.values():
+        with post(base + "/inference/v1/generate", dict(
+                model="parity", token_ids=[1], sampling_params=dict(max_tokens=1),
+                stream=True)) as response:
+            response.read()
+    first, failed = header(experiment="E2", engine=VERSIONS[engine]), 0
+    with path.open("x") as f:
+        print(json.dumps(first), file=f, flush=True)
+        for rep in range(REPETITIONS):
+            for size in SIZES:
+                for warm in (bool(rep % 2), not rep % 2):
+                    try:
+                        row = sample(engine, size, rep, warm)
+                    except (OSError, ValueError, KeyError, TypeError) as error:
+                        failed += 1
+                        row = dict(engine=engine, size=size, repetition=rep, warm=warm,
+                                   error=repr(error))
+                    print(json.dumps(row), file=f, flush=True)
+    print(f"{REPETITIONS * len(SIZES) * 2} requests, {failed} failed")
+    return failed
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("engine", choices=["sim", "detsim"])
-    parser.add_argument("file", type=Path)
-    parser.add_argument("--report", action="store_true")
+    parser.add_argument("command", choices=[*VERSIONS, "report"])
+    parser.add_argument("path", type=Path, help="new output file, or the folder with both files")
     args = parser.parse_args()
-    if not args.report:
-        if args.file.exists():
-            parser.error("Output file already exists")
-        # llm-d registers cache counters only after its first generation.
-        for base in ENGINES.values():
-            with post(base + "/inference/v1/generate", dict(
-                    model="parity", token_ids=[1], sampling_params=dict(max_tokens=1),
-                    stream=True)) as response:
-                response.read()
-        with args.file.open("x") as f:
-            for rep in range(20):
-                for size in SIZES:
-                    for warm in (bool(rep % 2), not rep % 2):
-                        row = sample(args.engine, size, rep, warm)
-                        print(json.dumps(row), file=f, flush=True)
-    report([json.loads(line) for line in args.file.read_text().splitlines()])
+    if args.command == "report":
+        print("\n".join(report(args.path)))
+    elif measure(args.command, args.path):
+        raise SystemExit("A request failed")
