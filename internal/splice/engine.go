@@ -150,6 +150,41 @@ func NewEngine(cfg Config, up Upstream, picker Picker, obs Observer, tracer trac
 
 func (e *Engine) Config() Config { return e.cfg }
 
+// Pick waits up to PickWait for a replica. A replica in failed has to pass a
+// health check first.
+func (e *Engine) Pick(ctx context.Context, failed []string) (Lease, error) {
+	ctx, cancel := context.WithTimeout(ctx, e.cfg.PickWait)
+	defer cancel()
+	var probed []string
+	for {
+		l, err := e.picker.PickForAttempt(ctx, failed, probed)
+		if err != nil {
+			return nil, fmt.Errorf("no replica available: %w", err)
+		}
+		if !slices.Contains(failed, l.Name()) {
+			return l, nil
+		}
+		if slices.Contains(probed, l.Name()) {
+			probed = probed[:0]
+		}
+		probe, stop := context.WithTimeout(ctx, 100*time.Millisecond)
+		err = e.up.Health(probe, l.URL())
+		stop()
+		if err == nil {
+			return l, nil
+		}
+		probed = append(probed, l.Name())
+		// A failed probe costs no retry or splice. Release the lease
+		// before sleeping so other requests can pick independently.
+		l.Release()
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("no replica recovered: %w", ctx.Err())
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
 // Readers reports running upstream reader goroutines.
 func (e *Engine) Readers() int64 { return e.inflight.Load() }
 
@@ -323,7 +358,7 @@ func (s *session) remaining() int { return s.req.MaxTokens - len(s.committed) }
 
 func (s *session) run() {
 	for {
-		lease, err := s.pick()
+		lease, err := s.e.Pick(s.ctx, s.failed)
 		if s.ctx.Err() != nil {
 			if err == nil {
 				lease.Release()
@@ -347,39 +382,6 @@ func (s *session) run() {
 		lease.Release()
 		if done {
 			return
-		}
-	}
-}
-
-func (s *session) pick() (Lease, error) {
-	ctx, cancel := context.WithTimeout(s.ctx, s.e.cfg.PickWait)
-	defer cancel()
-	var probed []string
-	for {
-		l, err := s.e.picker.PickForAttempt(ctx, s.failed, probed)
-		if err != nil {
-			return nil, fmt.Errorf("no replica available: %w", err)
-		}
-		if !slices.Contains(s.failed, l.Name()) {
-			return l, nil
-		}
-		if slices.Contains(probed, l.Name()) {
-			probed = probed[:0]
-		}
-		probe, stop := context.WithTimeout(ctx, 100*time.Millisecond)
-		err = s.e.up.Health(probe, l.URL())
-		stop()
-		if err == nil {
-			return l, nil
-		}
-		probed = append(probed, l.Name())
-		// A failed probe costs no retry or splice. Release the lease
-		// before sleeping so other requests can pick independently.
-		l.Release()
-		select {
-		case <-ctx.Done():
-			return nil, fmt.Errorf("no replica recovered: %w", ctx.Err())
-		case <-time.After(50 * time.Millisecond):
 		}
 	}
 }

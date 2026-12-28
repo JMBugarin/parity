@@ -872,6 +872,30 @@ func TestAllEnginesRestart(t *testing.T) {
 	}
 }
 
+// A new request waits for an engine as long as a stream does.
+func TestRequestDuringARestart(t *testing.T) {
+	for _, tc := range []struct {
+		down   time.Duration
+		status int
+	}{{300 * time.Millisecond, 200}, {time.Minute, 503}} {
+		d := &restarting{RoundTripper: upstream.NewTransport(upstream.Options{})}
+		g := serve(t, Config{RenderRetries: 2}, splice.Config{}, replica{rendered: upTo(2), generate: func(w http.ResponseWriter, r *http.Request) {
+			sendChunk(w, []int{2, 3}, "ab", "length")
+		}})
+		g.up = upstream.New(upstream.Options{Transport: d})
+		g.engine = splice.NewEngine(splice.Config{PickWait: time.Second}, g.up, g.pool, nil, nil)
+		start := time.Now()
+		d.back.Store(start.Add(tc.down).UnixNano())
+		x := ask(g)
+		elapsed := time.Since(start)
+		g.engine.Wait()
+		checkReleased(t, g.pool)
+		if x.Status != tc.status || (x.Text == "ab") != (tc.status == 200) || elapsed > 1500*time.Millisecond {
+			t.Errorf("engines down for %v: status %d, text %q after %v, want %d", tc.down, x.Status, x.Text, elapsed, tc.status)
+		}
+	}
+}
+
 func TestRestartPickWait(t *testing.T) {
 	for _, before := range []bool{false, true} {
 		d := &restarting{RoundTripper: upstream.NewTransport(upstream.Options{})}

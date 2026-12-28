@@ -23,7 +23,7 @@ If every available replica has failed this request, the gateway can wait up to `
 ## Not promised
 
 - The client's own connection dropping. There is no `Last-Event-ID` resume.
-- All engines stopping at nearly the same time. A stream waits up to 2 s for one of them to pass its health check. It ends with an error if none does, or if it has used its two failovers. A new request gets an HTTP 502 or 503 if no engine accepts its first call. [E4](e4.md) tests this with two engines that stop within 2 s.
+- All engines stopping at nearly the same time. A stream waits up to 2 s for one of them to pass its health check. It ends with an error if none does, or if it has used its two failovers. A new request waits as long before it gets an HTTP 502 or 503. [E4](e4.md) tests this with two engines that stop within 2 s.
 - A gateway crash. Streams on a gateway that dies are lost; a gateway that is drained finishes them (`--shutdown-grace`).
 - `n > 1`, beam search, logprobs. The gateway rejects these with 400.
 - Parsed tool calls, parsed reasoning, `echo` and `prompt_logprobs`. The gateway returns the model's raw text.

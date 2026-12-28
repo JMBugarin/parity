@@ -400,9 +400,9 @@ func (g *Gateway) render(ctx context.Context, m map[string]json.RawMessage, fwd 
 	var failed []string
 	var lastErr error
 	for i := 0; i <= g.cfg.RenderRetries; i++ {
-		l, err := g.pick(ctx, failed)
+		l, err := g.engine.Pick(ctx, failed)
 		if err != nil {
-			return nil, http.StatusServiceUnavailable, errors.New("no replica available")
+			return nil, http.StatusServiceUnavailable, err
 		}
 		span.SetAttributes(attribute.String("parity.replica", l.Name()))
 		rd, err := g.up.Render(ctx, l.URL(), rb, hdr)
