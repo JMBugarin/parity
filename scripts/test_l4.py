@@ -40,6 +40,25 @@ exec detsim --addr="127.0.0.1:$port" --model=parity --prefix-cache-blocks="$cach
 """
 
 
+def run_main(mode, n, remote):
+    """Run main without Modal. Return the error that ended it and the rows after the header."""
+    function, name = (l4.compare, "remote_gen") if mode == "compare" else (l4.interrupt, "remote")
+    error = None
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "out.jsonl"
+        with (
+            patch.object(function, name, remote, create=True),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            try:
+                l4.main(mode=mode, n=n, output=str(path))
+            except BaseException as raised:
+                error = raised
+        first, *rows = map(json.loads, path.read_text().splitlines())
+    assert first["type"] == "header" and len(first["commit"]) >= 40
+    return error, rows
+
+
 class ComparisonTests(unittest.TestCase):
     def test_mixed_control(self):
         refs = [list(range(320)) for _ in range(3)]
@@ -112,20 +131,22 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(len(set(QUESTIONS)), 200)
         self.assertNotIn(l4.WARMUP, QUESTIONS)
 
-    def test_main_writes_rejected_trials(self):
-        trials = [{"type": "interruption"}, RuntimeError("no unambiguous active replica")] * 15
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "out.jsonl"
-            with (
-                patch.object(l4.interrupt, "remote", MagicMock(side_effect=trials), create=True),
-                contextlib.redirect_stdout(io.StringIO()),
-            ):
-                l4.main(mode="interrupt", n=10, output=str(path))
-            first, *rows = map(json.loads, path.read_text().splitlines())
-        self.assertRegex(first["commit"], "^[0-9a-f]{40}")
+    def test_main_goes_on_after_a_rejected_trial(self):
+        trials = [{"type": "interruption"}, {"type": "rejected", "error": "missed"}] * 15
+        error, rows = run_main("interrupt", 10, MagicMock(side_effect=trials))
+        self.assertIsNone(error)
         self.assertEqual(len({(r["k"], r["prompt_index"]) for r in rows}), 30)
         self.assertEqual([r["type"] for r in rows], ["interruption", "rejected"] * 15)
-        self.assertIn("no unambiguous", rows[1]["error"])
+
+    def test_main_stops_after_any_other_error(self):
+        for error in (ValueError("replay read a cached prefix"), KeyError("parity"), KeyboardInterrupt()):
+            with self.subTest(error=error):
+                remote = MagicMock(side_effect=[{"type": "interruption"}, *[error] * 29])
+                raised, rows = run_main("interrupt", 10, remote)
+                self.assertIs(raised, error)
+                self.assertEqual(remote.call_count, 2)
+                self.assertEqual([r["type"] for r in rows], ["interruption", "failed"])
+                self.assertEqual((rows[1]["k"], rows[1]["prompt_index"], rows[1]["error"]), (16, 1, repr(error)))
 
     def test_reject_unknown_size_before_allocation(self):
         for mode, n in (("compare", 1), ("interrupt", 200), ("other", 8)):
@@ -200,11 +221,16 @@ class EngineTests(unittest.TestCase):
                 tokens = {"repeat": 2560, "mixed": 1808}.get(row["k"]) or 8 * (320 - row["k"])
                 self.assertAlmostEqual(row["tokens_per_s"] * row["wall_s"], tokens)
 
-    def test_compare_rejects_a_cached_prefix(self):
-        with patch.dict(os.environ, FAKE_CACHE="2048"), self.assertRaisesRegex(
-            ValueError, "cached prefix"
+    def test_a_cached_prefix_stops_main(self):
+        for mode, n, function, itl, before in (
+            ("compare", 8, l4.compare, "200us", 2),
+            ("interrupt", 10, l4.interrupt, "2ms", 0),
         ):
-            list(l4.compare(True, QUESTIONS[:8]))
+            with self.subTest(mode), patch.dict(os.environ, FAKE_ITL=itl, FAKE_CACHE="2048"):
+                error, rows = run_main(mode, n, function)
+                self.assertRegex(str(error), "cached prefix")
+                self.assertEqual([r["type"] for r in rows[before:]], ["failed"])
+                self.assertIn("cached prefix", rows[-1]["error"])
 
     def test_interrupt(self):
         with patch.dict(os.environ, FAKE_ITL="2ms"):
@@ -230,19 +256,11 @@ class EngineTests(unittest.TestCase):
             time.sleep(0.1)
             killpg(pid, sig)
 
-        with (
-            patch.dict(os.environ, FAKE_ITL="2ms"),
-            patch.object(l4.os, "killpg", late),
-            self.assertRaisesRegex(RuntimeError, "invalid interruption"),
-        ):
-            l4.interrupt(True, 64, QUESTIONS[0])
-
-    def test_interrupt_rejects_a_cached_prefix(self):
-        with (
-            patch.dict(os.environ, FAKE_ITL="2ms", FAKE_CACHE="2048"),
-            self.assertRaisesRegex(ValueError, "cached prefix"),
-        ):
-            l4.interrupt(True, 64, QUESTIONS[0])
+        for boundary in (64, 319):  # The second one gives the whole answer before the kill.
+            with patch.dict(os.environ, FAKE_ITL="2ms"), patch.object(l4.os, "killpg", late):
+                row = l4.interrupt(True, boundary, QUESTIONS[0])
+            self.assertEqual((row["type"], row["error"]), ("rejected", "the kill missed the boundary"))
+        self.assertEqual(len(row["usage"]["parity"]["attempts"]), 1)
 
 
 if __name__ == "__main__":

@@ -305,6 +305,7 @@ def compare(invariant, questions):
     image=image, gpu="L4", cpu=6, memory=24576, timeout=1200, retries=0, scaledown_window=2
 )
 def interrupt(invariant, boundary, question):
+    """Return a rejected trial only if the kill missed the boundary. Raise any other error."""
     with serve(PORTS["a"], invariant) as a, serve(PORTS["b"], invariant) as b:
         workers = {"a": a, "b": b}
         setup = [config(PORTS[key]) for key in workers]
@@ -353,23 +354,22 @@ def interrupt(invariant, boundary, question):
                         if len(ids) == boundary:
                             victim = active[0]
                             os.killpg(workers[victim].pid, signal.SIGKILL)
-            if victim is None:
-                raise RuntimeError("stream skipped the requested kill boundary")
-            killed = workers[victim].wait(timeout=10)
+            killed = victim and workers[victim].wait(timeout=10)
+            cached = {k: lookups(PORTS[k], before[k]) for k in workers if k != victim}
+            survivor = next(key for key in workers if key not in active)
             attempts = usage["parity"]["attempts"]
+            missed = len(attempts) == 1 or attempts[1]["start_at"] > boundary
             if (
-                killed != -signal.SIGKILL
-                or len(attempts) != 2
-                or attempts[0]["replica"] != victim
-                or attempts[1]["replica"] == victim
-                or attempts[1]["start_at"] != boundary
-                or usage["parity"]["failovers"] != 1
+                killed not in (None, -signal.SIGKILL)
+                or [a["replica"] for a in attempts] not in (active, [victim, survivor])
+                or not missed and attempts[1]["start_at"] != boundary
+                or usage["parity"]["failovers"] != len(attempts) - 1
                 or usage["completion_tokens"] != 320
                 or len(ids) != 320
-                or gap is None
             ):
                 raise RuntimeError("invalid interruption", usage)
-            survivor = attempts[1]["replica"]
+            if missed:
+                return {"type": "rejected", "error": "the kill missed the boundary", "usage": usage}
             matches = ids[:boundary] == reference[:boundary]
             return {
                 "type": "interruption",
@@ -377,7 +377,7 @@ def interrupt(invariant, boundary, question):
                 "usage": usage,
                 "client_gap_ms": gap,
                 "killed": killed,
-                "survivor_cache": lookups(PORTS[survivor], before[survivor]),
+                "survivor_cache": cached[survivor],
                 "prefix_matches": matches,
                 "first_delta": (
                     difference(reference[boundary:], ids[boundary:]) if matches else None
@@ -405,17 +405,19 @@ def main(mode: str = "probe", invariant: bool = False, n: int = 1, output: str =
             print(json.dumps(row), file=f, flush=True)
 
         write(first)
-        if mode == "compare":
-            for row in compare.remote_gen(invariant, questions):
-                write(row)
-                print(row["type"], row.get("concurrency"), row.get("k"), row.get("wall_s"))
-            return
-        for boundary in (16, 64, 256):
-            for index, question in enumerate(questions):
-                trial = {"invariant": invariant, "k": boundary, "prompt_index": index}
-                try:
+        trial = {"invariant": invariant}
+        try:
+            if mode == "compare":
+                for row in compare.remote_gen(invariant, questions):
+                    write(row)
+                    print(row["type"], row.get("concurrency"), row.get("k"), row.get("wall_s"))
+                return
+            for boundary in (16, 64, 256):
+                for index, question in enumerate(questions):
+                    trial = {"invariant": invariant, "k": boundary, "prompt_index": index}
                     row = interrupt.remote(invariant, boundary, question)
-                except (OSError, RuntimeError, ValueError) as error:
-                    row = {"type": "rejected", "error": repr(error)}
-                write({**trial, **row})
-                print(row["type"], boundary, index, row.get("client_gap_ms"))
+                    write({**trial, **row})
+                    print(row["type"], boundary, index, row.get("client_gap_ms"))
+        except BaseException as error:
+            write({**trial, "type": "failed", "error": repr(error)})
+            raise
