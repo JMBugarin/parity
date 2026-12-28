@@ -1,0 +1,13 @@
+# Replace newName with your registry. The nodes in cpu.yaml need an amd64 image.
+resources:
+  - ../rolling
+images:
+  - name: parity
+    newName: 111122223333.dkr.ecr.us-east-2.amazonaws.com/parity
+    newTag: local
+patches:
+  - target: {kind: Deployment}
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/imagePullPolicy
+        value: IfNotPresent
