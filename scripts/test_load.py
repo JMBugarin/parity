@@ -6,7 +6,6 @@ import http.server
 import io
 import itertools
 import json
-import shutil
 import socket
 import subprocess
 import sys
@@ -76,19 +75,44 @@ class ResumeGapTests(LocalTests):
         self.assertEqual(len(rows), 8)
         for row in rows:
             self.assertEqual(row["reprefill"], row["size"])
-            self.assertEqual(row["cached"] > 0, row["warm"])
+            self.assertEqual(row["cached"], row["warm"] and row["size"] - 16)
             prefill = (row["size"] - row["cached"]) * 0.05
             self.assertGreater(row["gap_ms"], prefill)
             self.assertLess(row["gap_ms"], prefill + 100)
-        shutil.copy(path, self.tmp / "sim.jsonl")
+        (self.tmp / "sim.jsonl").write_text(path.read_text().replace(e2.VERSIONS["detsim"], e2.VERSIONS["sim"])
+                                            .replace('"engine": "detsim"', '"engine": "sim"'))
         self.assertEqual(len(e2.report(self.tmp)), 6)
 
-        # Used engines still hold the prompts, so their cold requests are not valid.
+        # Used engines still hold the prompts and the answers, so no request is valid.
         path.unlink()
-        self.assertEqual(e2.measure("detsim", path), 4)
-        self.assertEqual(path.read_text().count("unexpected prefix hits"), 4)
+        self.assertEqual(e2.measure("detsim", path), 8)
+        self.assertEqual(path.read_text().count("or prefix hits"), 8)
         with self.assertRaisesRegex(ValueError, "failed request"):
             e2.report(self.tmp)
+
+
+class GapReportTests(unittest.TestCase):
+    def files(self, version=e2.VERSIONS["sim"], **changes):
+        """Write the files of a correct run, but change the last request, a warm one with 8,192 tokens."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for engine in ("detsim", "sim"):
+            rows = [dict(engine=engine, size=size, repetition=rep, warm=warm, cached=size - 16 if warm else 0,
+                         reprefill=size, gap_ms=8.501 if warm else size / 20)
+                    for warm in (False, True) for size in e2.SIZES for rep in range(e2.REPETITIONS)]
+            if engine == "sim":
+                rows[-1].update(changes)
+            first = dict(engine=version if engine == "sim" else e2.VERSIONS[engine])
+            (Path(tmp.name) / (engine + ".jsonl")).write_text("\n".join(map(json.dumps, [first, *rows])))
+        return Path(tmp.name)
+
+    def test_report_checks_each_request(self):
+        self.assertEqual(e2.report(self.files())[5], "| 8,192 | 409.60 / 409.60 | 8.50 / 8.50 | 409.60 / 409.60 | 8.50 / 8.50 |")
+        for changes in (dict(cached=8192), dict(cached=8160), dict(reprefill=8191), dict(engine="detsim")):
+            with self.subTest(changes), self.assertRaisesRegex(ValueError, "unexpected engine, length or prefix hits"):
+                e2.report(self.files(**changes))
+        with self.assertRaisesRegex(ValueError, "sim.jsonl has the measurement of detsim"):
+            e2.report(self.files(version=e2.VERSIONS["detsim"]))
 
 
 def chunk(ids=None, text="", finish=None):

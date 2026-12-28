@@ -82,23 +82,29 @@ def sample(engine, size, rep, warm):
     meta = usage["parity"]
     a, b = meta["attempts"]
     if (meta["failovers"] != 1 or a["replica"] == b["replica"] or gap is None
-            or tokens != 24 or usage["completion_tokens"] != 24 or b["start_at"] != 16
-            or b["reprefill_tokens"] != size):
+            or tokens != 24 or usage["completion_tokens"] != 24 or b["start_at"] != 16):
         raise ValueError((usage, tokens, gap))
     dest = b["replica"]
-    cached = hits(ENGINES[dest]) - before[dest]
-    if (warm and cached < len(ids) // 16 * 16) or (not warm and cached != 0):
-        raise ValueError((prefix, "unexpected prefix hits", cached))
-    return dict(engine=engine, size=size, repetition=rep, warm=warm, cached=cached,
-                reprefill=b["reprefill_tokens"], gap_ms=gap, target=dest)
+    row = dict(engine=engine, size=size, repetition=rep, warm=warm, cached=hits(ENGINES[dest]) - before[dest],
+               reprefill=b["reprefill_tokens"], gap_ms=gap, target=dest)
+    check(row, engine)
+    return row
+
+
+def check(row, engine):
+    """A warm target has the whole prompt, but none of the 16 generated tokens."""
+    size = row["size"]
+    if (row["engine"], row["reprefill"], row["cached"]) != (engine, size, size - 16 if row["warm"] else 0):
+        raise ValueError(f"unexpected engine, length or prefix hits: {row}")
 
 
 def report(folder):
     """The table and the slopes of docs/e2.md."""
     cells, slopes = {size: [] for size in SIZES}, []
     for engine in ("detsim", "sim"):
-        lines = (folder / (engine + ".jsonl")).read_text().splitlines()[1:]
-        rows = [json.loads(line) for line in lines]
+        first, *rows = map(json.loads, (folder / (engine + ".jsonl")).read_text().splitlines())
+        if first["engine"] != VERSIONS[engine]:
+            raise ValueError(f"{engine}.jsonl has the measurement of {first['engine']}")
         for warm in (False, True):
             points = []
             for size in SIZES:
@@ -106,6 +112,8 @@ def report(folder):
                 if (sorted(r["repetition"] for r in cell) != list(range(REPETITIONS))
                         or any("error" in r for r in cell)):
                     raise ValueError(f"{engine} {size}: incomplete cell, duplicate or failed request")
+                for row in cell:
+                    check(row, engine)
                 gaps = sorted(r["gap_ms"] for r in cell)
                 points.append((statistics.mean(r["reprefill"] for r in cell), statistics.median(gaps)))
                 p95 = gaps[math.ceil(.95 * len(gaps)) - 1]
