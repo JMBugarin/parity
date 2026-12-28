@@ -90,11 +90,11 @@ func DetsimSampled(m *detsim.Model, prompt []int, t *Transcript, sp detsim.Sampl
 		if a.StartAt != next {
 			return &Violation{"attempt_bounds", "attempt " + itoa(a.N) + " starts at " + itoa(a.StartAt) + ", previous ended at " + itoa(next)}
 		}
-		end := a.StartAt + a.Tokens
-		next = end
-		if a.StartAt > len(ids) || end > len(ids) {
+		if a.Tokens < 0 || a.Tokens > len(ids)-a.StartAt {
 			return &Violation{"attempt_bounds", "attempt token range outside the stream"}
 		}
+		end := a.StartAt + a.Tokens
+		next = end
 		prefix := append(append([]int(nil), prompt...), ids[:a.StartAt]...)
 		want, _ := m.Run(prefix, a.Tokens, sp)
 		if v := CompareTokens(ids[a.StartAt:end], want); v != nil {

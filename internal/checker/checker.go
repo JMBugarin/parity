@@ -26,14 +26,17 @@ type Attempt struct {
 }
 
 type Usage struct {
-	PromptTokens     int `json:"prompt_tokens"`
-	CompletionTokens int `json:"completion_tokens"`
-	TotalTokens      int `json:"total_tokens"`
-	Parity           *struct {
-		ReprefillTokens int       `json:"reprefill_tokens"`
-		Failovers       int       `json:"failovers"`
-		Attempts        []Attempt `json:"attempts"`
-	} `json:"parity"`
+	PromptTokens     int     `json:"prompt_tokens"`
+	CompletionTokens int     `json:"completion_tokens"`
+	TotalTokens      int     `json:"total_tokens"`
+	Parity           *Parity `json:"parity"`
+}
+
+// Parity mirrors the gateway's usage.parity object.
+type Parity struct {
+	ReprefillTokens int       `json:"reprefill_tokens"`
+	Failovers       int       `json:"failovers"`
+	Attempts        []Attempt `json:"attempts"`
 }
 
 // Piece is one content chunk as the client received it.
@@ -121,6 +124,9 @@ func Read(resp *http.Response, start time.Time) *Transcript {
 			continue
 		}
 		if bytes.Equal(ev.Data, []byte("[DONE]")) {
+			if t.Done {
+				t.Malformed = append(t.Malformed, "two [DONE] events")
+			}
 			t.Done = true
 			continue
 		}
@@ -152,6 +158,9 @@ func Read(resp *http.Response, start time.Time) *Transcript {
 				got = *ch.Delta.Content
 			}
 			if got != "" || len(ch.TokenIDs) > 0 {
+				if t.Finish != "" {
+					t.Malformed = append(t.Malformed, "output after the finish reason")
+				}
 				at := time.Since(start)
 				if len(t.Pieces) == 0 {
 					t.FirstAt = at
@@ -285,6 +294,9 @@ func Check(t *Transcript, want *Expected, decoded string, skipDecode bool) []Vio
 	}
 	if !t.Done {
 		add("no_done", "stream ended without [DONE]")
+	}
+	if t.Error == "" && t.Finish != "stop" && t.Finish != "length" {
+		add("bad_finish", "finish reason %q", t.Finish)
 	}
 	for _, m := range t.Malformed {
 		add("malformed", "%s", m)

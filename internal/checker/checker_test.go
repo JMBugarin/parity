@@ -1,6 +1,65 @@
 package checker
 
-import "testing"
+import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/JMBugarin/parity/internal/detsim"
+)
+
+func TestStreamEndings(t *testing.T) {
+	const (
+		text  = `{"choices":[{"delta":{"content":"a"},"token_ids":[2]}]}`
+		stop  = `{"choices":[{"delta":{},"finish_reason":"stop"}]}`
+		abort = `{"choices":[{"delta":{},"finish_reason":"abort"}]}`
+		usage = `{"choices":[],"usage":{"completion_tokens":1}}`
+		done  = "[DONE]"
+	)
+	for _, c := range []struct {
+		name   string
+		events []string
+		kinds  string
+	}{
+		{"complete", []string{text, stop, usage, done}, ""},
+		{"no finish", []string{text, done}, "bad_finish"},
+		{"no events", []string{done}, "bad_finish"},
+		{"aborted", []string{text, abort, done}, "bad_finish"},
+		{"no done", []string{text, stop}, "no_done"},
+		{"output after the finish", []string{text, stop, text, done}, "malformed"},
+		{"two done", []string{text, stop, done, done}, "malformed"},
+		{"data after done", []string{text, stop, done, usage}, "malformed"},
+	} {
+		w := httptest.NewRecorder()
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, ev := range c.events {
+			_, _ = w.WriteString("data: " + ev + "\n\n")
+		}
+		got := Read(w.Result(), time.Now())
+		var kinds []string
+		for _, v := range Check(got, nil, "", true) {
+			if v.Kind != "usage_mismatch" {
+				kinds = append(kinds, v.Kind)
+			}
+		}
+		if strings.Join(kinds, ",") != c.kinds {
+			t.Errorf("%s: got %v, want %q", c.name, kinds, c.kinds)
+		}
+	}
+}
+
+func TestAttemptBounds(t *testing.T) {
+	m := &detsim.Model{Vocab: detsim.NewVocab(), Seed: 1}
+	for _, tokens := range []int{-1, 2, int(^uint(0) >> 1)} {
+		got := &Transcript{Status: http.StatusOK, IDs: []int{5}, Usage: &Usage{}}
+		got.Usage.Parity = &Parity{Attempts: []Attempt{{N: 1, Tokens: tokens}}}
+		if v := DetsimSampled(m, []int{1}, got, detsim.Sampling{}); v == nil || v.Kind != "attempt_bounds" {
+			t.Errorf("%d tokens: got %v", tokens, v)
+		}
+	}
+}
 
 func TestCompareTokens(t *testing.T) {
 	want := []int{1, 2, 3, 4, 5}
