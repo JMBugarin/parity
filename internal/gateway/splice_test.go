@@ -180,13 +180,13 @@ func TestRecordedPartialCharacter(t *testing.T) {
 
 // slowDetokenizer is detokenize_incrementally of vLLM v0.34.0. It compares
 // lengths, so it drops the end of a character that began in the prompt.
-func slowDetokenizer(v *detsim.Vocab, prompt []int) func(int) string {
+func slowDetokenizer(v *detsim.Vocab, prompt []int, skip bool) func(int) string {
 	tokens := slices.Clone(prompt[max(0, len(prompt)-7):])
 	read := len(tokens)
 	prefix := max(read-5, 0)
 	return func(id int) string {
 		tokens = append(tokens, id)
-		before, now := []rune(v.Decode(tokens[prefix:read], true)), []rune(v.Decode(tokens[prefix:], true))
+		before, now := []rune(v.Decode(tokens[prefix:read], skip)), []rune(v.Decode(tokens[prefix:], skip))
 		if len(now) <= len(before) || now[len(now)-1] == utf8.RuneError {
 			return ""
 		}
@@ -210,9 +210,13 @@ func (h inMemory) RoundTrip(r *http.Request) (*http.Response, error) {
 // tokens.
 func TestResumeInsideCharacters(t *testing.T) {
 	alphabets := [][]string{{"🦊"}, {"🦊", "🦊", "a"}, {"é", "日", " 🦊", "a", "\n"}}
-	fast := func(v *detsim.Vocab, p []int) func(int) string { return detsim.NewDecodeStream(v, p, true, false).Step }
-	fixed := func(v *detsim.Vocab, p []int) func(int) string { return detsim.NewDecodeStream(v, p, true, true).Step }
-	for name, start := range map[string]func(*detsim.Vocab, []int) func(int) string{
+	fast := func(v *detsim.Vocab, p []int, skip bool) func(int) string {
+		return detsim.NewDecodeStream(v, p, skip, false).Step
+	}
+	fixed := func(v *detsim.Vocab, p []int, skip bool) func(int) string {
+		return detsim.NewDecodeStream(v, p, skip, true).Step
+	}
+	for name, start := range map[string]func(*detsim.Vocab, []int, bool) func(int) string{
 		"fast": fast, "fixed": fixed, "slow": slowDetokenizer,
 		"late fast": fast, "late fixed": fixed, "late slow": slowDetokenizer,
 	} {
@@ -222,13 +226,15 @@ func TestResumeInsideCharacters(t *testing.T) {
 			var prompt, ids, chunk, cuts []int
 			var finish string
 			var delay int
+			var skip bool
+			var mode string
 			send := func(w http.ResponseWriter, r *http.Request) {
 				var in struct {
 					TokenIDs []int `json:"token_ids"`
 				}
 				_ = json.NewDecoder(r.Body).Decode(&in)
 				at, attempt := len(in.TokenIDs)-len(prompt), int(r.Header.Get("X-Parity-Attempt")[0]-'1')
-				stop, step := len(ids), start(v, in.TokenIDs)
+				stop, step := len(ids), start(v, in.TokenIDs, skip)
 				if attempt < len(cuts) {
 					stop = min(at+cuts[attempt], len(ids)-1)
 				}
@@ -257,6 +263,16 @@ func TestResumeInsideCharacters(t *testing.T) {
 			pool.Update([]balance.Endpoint{{Name: "a", URL: "http://a", Ready: true}})
 			var request string
 			up := upstream.New(upstream.Options{Transport: inMemory{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/detokenize" {
+					switch mode {
+					case "unavailable":
+						w.WriteHeader(503)
+						return
+					case "{}", "null", `{"prompt":""}`, `{"prompt":"different"}`:
+						io.WriteString(w, mode)
+						return
+					}
+				}
 				replica{rendered: request, generate: send, detokenize: func(ids []int) string { return v.Decode(ids, false) }}.ServeHTTP(w, r)
 			})}})
 			engine := splice.NewEngine(splice.Config{MaxSplices: 2, MaxRetries: 2, VerifySplice: true}, up, pool, nil, nil)
@@ -277,37 +293,72 @@ func TestResumeInsideCharacters(t *testing.T) {
 				}
 				return ids
 			}
-			for i := range 900 {
-				v.Tokens = v.Tokens[:known]
-				alphabet := alphabets[i%len(alphabets)]
-				prompt, ids, finish = text(alphabet, 1+rnd.IntN(6)), text(alphabet, 6+rnd.IntN(12)), "stop"
-				switch rnd.IntN(3) {
-				case 0:
-					ids, finish = ids[:max(2, len(ids)-rnd.IntN(3))], "length"
-				case 1:
-					ids = append(ids, detsim.TokIMEnd)
-				case 2: // The last token is an ordinary one from stop_token_ids.
+			for _, kind := range []string{"original", "literal skip", "literal keep", "single skip", "single keep", "group skip", "group keep", "unavailable", "{}", "null", `{"prompt":""}`, `{"prompt":"different"}`} {
+				mode = kind
+				total, failed := 180, 0
+				if mode == "original" {
+					total = 900
 				}
-				if strings.HasPrefix(name, "late") {
-					delay = 1 + rnd.IntN(3)
-				}
-				chunk = []int{1 + rnd.IntN(4), 1 + rnd.IntN(4), 1 + rnd.IntN(4)}
-				cuts = []int{1 + rnd.IntN(len(ids)), 1 + rnd.IntN(len(ids))}
-				b, _ := json.Marshal(map[string]any{"token_ids": prompt, "sampling_params": map[string]int{"max_tokens": len(ids)}})
-				request = string(b)
+				for i := range total {
+					v.Tokens = v.Tokens[:known]
+					alphabet := alphabets[i%len(alphabets)]
+					prompt, ids, finish = text(alphabet, 1+rnd.IntN(6)), text(alphabet, 6+rnd.IntN(12)), "stop"
+					skip = !strings.HasSuffix(mode, "keep")
+					if mode != "original" {
+						// Insert literals at complete character boundaries. A special
+						// token can also separate the bytes of a single character.
+						v.Tokens = append(v.Tokens, detsim.Token{Bytes: []byte("[1]")})
+						ids = append(ids, v.Size()-1)
+						ids = append(ids, v.Encode("<br>List<int>")...)
+						if !strings.HasPrefix(mode, "literal") {
+							for j := len(ids) - 1; j > 0; j-- {
+								if rnd.IntN(5) == 0 {
+									ids = slices.Insert(ids, j, detsim.TokIMStart)
+								}
+							}
+						}
+					}
+					switch rnd.IntN(3) {
+					case 0:
+						ids, finish = ids[:max(2, len(ids)-rnd.IntN(3))], "length"
+					case 1:
+						ids = append(ids, detsim.TokIMEnd)
+					case 2: // The last token is an ordinary one from stop_token_ids.
+					}
+					if strings.HasPrefix(name, "late") {
+						delay = 1 + rnd.IntN(3)
+					}
+					chunk = []int{1 + rnd.IntN(4), 1 + rnd.IntN(4), 1 + rnd.IntN(4)}
+					if strings.HasPrefix(mode, "single") {
+						chunk = []int{1}
+					}
+					cuts = []int{1 + rnd.IntN(len(ids)), 1 + rnd.IntN(len(ids))}
+					b, _ := json.Marshal(map[string]any{"token_ids": prompt, "sampling_params": map[string]any{"max_tokens": len(ids), "skip_special_tokens": skip}})
+					request = string(b)
 
-				want := &checker.Expected{IDs: ids, Finish: finish}
-				step := start(v, prompt)
-				for k, id := range ids {
-					if k < len(ids)-1 || finish != "stop" {
-						want.Text += step(id)
+					want := &checker.Expected{IDs: ids, Finish: finish}
+					step := start(v, prompt, skip)
+					for k, id := range ids {
+						if k < len(ids)-1 || finish != "stop" {
+							want.Text += step(id)
+						}
+					}
+					got := ask(g)
+					engine.Wait()
+					mustFinish := mode == "original" || strings.HasSuffix(mode, "keep") || (mode == "literal skip" || mode == "single skip") && delay == 0
+					if got.Error != "" && !mustFinish {
+						failed++
+						if mode == "literal skip" && !strings.Contains(got.Error, "ambiguous held token") {
+							t.Fatalf("unexpected literal error: %s", got.Error)
+						}
+						if got.Finish != "" || !got.Done || len(got.Malformed) > 0 || !strings.HasPrefix(want.Text, got.Text) || len(got.IDs) > len(ids) || !slices.Equal(got.IDs, ids[:len(got.IDs)]) {
+							t.Fatalf("%s %d wrong prefix: got %+v want %+v", mode, i, got, want)
+						}
+					} else if vs := checker.Check(got, want, "", true); len(vs) > 0 {
+						t.Fatalf("%s answer %d, %d-token chunks, stopped after %d: %v", mode, i, chunk, cuts, vs)
 					}
 				}
-				got := ask(g)
-				engine.Wait()
-				if vs := checker.Check(got, want, "", true); len(vs) > 0 {
-					t.Fatalf("answer %d, %d-token chunks, stopped after %d: %v", i, chunk, cuts, vs)
-				}
+				t.Logf("%s errors %d/%d (%.1f%%)", mode, failed, total, 100*float64(failed)/float64(total))
 			}
 		})
 	}
@@ -727,7 +778,7 @@ func TestExtraSlow(t *testing.T) {
 	v := detsim.NewVocab()
 	for n := range 8 {
 		b := []byte("🦊🦊c é日")
-		step := slowDetokenizer(v, v.Encode("ab"+string(b[:n])))
+		step := slowDetokenizer(v, v.Encode("ab"+string(b[:n])), true)
 		s := ""
 		for _, x := range b[n:] {
 			s += step(3 + int(x))
@@ -738,6 +789,28 @@ func TestExtraSlow(t *testing.T) {
 		}
 		if s != want {
 			t.Errorf("cut %d got %q want %q", n, s, want)
+		}
+	}
+}
+
+// A clean resume and a correct first delta do not validate the rest of
+// the stream. Check before accepting the next ID, even on an empty finish.
+func TestLaterResumedMismatch(t *testing.T) {
+	for _, last := range []string{"wrong", ""} {
+		got := ask(serve(t, Config{}, splice.Config{MaxSplices: 1, VerifySplice: true}, replica{
+			rendered: upTo(3),
+			generate: func(w http.ResponseWriter, r *http.Request) {
+				if firstAttempt(r) {
+					sendChunk(w, []int{2}, "a", "")
+					return
+				}
+				sendChunk(w, []int{3}, "b", "")
+				sendChunk(w, []int{4}, last, "length")
+			},
+			detokenize: func(ids []int) string { return "Pabc"[:len(ids)] },
+		}))
+		if got.Error == "" || got.Finish != "" || got.Text != "ab" || !slices.Equal(got.IDs, []int{2, 3}) || !got.Done || len(got.Malformed) > 0 {
+			t.Errorf("last %q: %+v", last, got)
 		}
 	}
 }
