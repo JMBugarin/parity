@@ -15,7 +15,7 @@ RUNS = (  # Action, deployment, gateway mode, preStop of the engines in seconds,
     ("kill", "detsim", "splice", 10, 3),
     ("double_kill", "detsim", "splice", 10, 3),
     ("kill", "detsim", "passthrough", 10, 3),
-    ("restart", "detsim", "splice", 2, 3),
+    ("restart", "detsim", "splice", 2, 5),
 )
 
 
