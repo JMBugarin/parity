@@ -88,9 +88,13 @@ class EvidenceTests(unittest.TestCase):
         self.assertGreater(plain["failed"], 0)
         self.assertIn(f"lost none of {kill['attempted']:,} streams, and {kill['resumed']} of them continued", README)
         self.assertIn(f"broke {plain['failed']} of {plain['attempted']:,}", README)
-        short = cells["restart", "detsim", "splice", 2]
-        self.assertIn(f"{short['failed']} of {short['attempted']:,} streams failed: {rolling.failures(short)}", doc)
-        self.assertEqual("had the same error" in doc, short["errors"]["HTTP 502"] > 0)
+        short, control = (cells["restart", "detsim", mode, 2] for mode in ("splice", "passthrough"))
+        late = sum(request[3] > 10**8 for row in rows("E4/kind.jsonl")[1:] for request in row["requests"]
+                   if (row["mode"], row["engine_pre_stop_s"]) == ("splice", 2))
+        self.assertIn(f"{short['failed'] or 'none'} of {short['attempted']:,} streams failed, and {late} had a pause", doc)
+        self.assertGreater(control["failed"], 0)
+        self.assertIn(f"{control['failed']} of {control['attempted']:,} streams failed: {rolling.failures(control)}", doc)
+        self.assertEqual("had the same error" in doc, control["errors"]["HTTP 502"] > 0)
         for name in ("eks-cpu", "eks-cpu-fail"):
             total = {k: sum(r[k] for r in rows(f"E4/{name}.jsonl")) for k in ("attempted", "completed")}
             self.assertIn(f"{total['completed']} of {total['attempted']} streams", doc)
