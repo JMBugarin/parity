@@ -22,6 +22,9 @@ import (
 
 func TestMain(m *testing.M) { goleak.VerifyTestMain(m) }
 
+// mutated is set when a deliberate bug is on. See mutation_test.go.
+var mutated bool
+
 type call struct {
 	content     string
 	maxTokens   int
@@ -116,12 +119,18 @@ func metrics(c *harness.Cluster, prefix string) []string {
 	return out
 }
 
-func checkAgainstReference(t *testing.T, c *harness.Cluster, k call) *checker.Transcript {
+func compare(t *testing.T, c *harness.Cluster, k call) (*checker.Transcript, []checker.Violation) {
 	t.Helper()
 	got := post(t, c, k)
 	want, prompt := expected(c, k)
 	decoded := checker.DetsimDecode(c.Engines[0].Vocab, prompt, got.IDs, k.stop, false)
-	if vs := checker.Check(got, want, decoded, false); len(vs) > 0 {
+	return got, checker.Check(got, want, decoded, false)
+}
+
+func checkAgainstReference(t *testing.T, c *harness.Cluster, k call) *checker.Transcript {
+	t.Helper()
+	got, vs := compare(t, c, k)
+	if len(vs) > 0 {
 		t.Fatalf("fault %q: %v\nnotes %v\nusage %+v", k.fault, vs, got.Notes, got.Usage)
 	}
 	return got

@@ -40,7 +40,10 @@ type Config struct {
 	// a character; the default reproduces vLLM v0.34.0.
 	FixedDetok   bool
 	DefaultFault string
-	Logger       *slog.Logger
+	// RefuseDetokenize counts down the /detokenize calls that get a 503.
+	// Replicas can share it.
+	RefuseDetokenize *atomic.Int64
+	Logger           *slog.Logger
 }
 
 // Server serves one replica.
@@ -191,6 +194,10 @@ func (s *Server) handleTokenize(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDetokenize(w http.ResponseWriter, r *http.Request) {
+	if n := s.cfg.RefuseDetokenize; n != nil && n.Add(-1) >= 0 {
+		writeError(w, http.StatusServiceUnavailable, "injected detokenize failure")
+		return
+	}
 	var req struct {
 		Tokens []int `json:"tokens"`
 	}

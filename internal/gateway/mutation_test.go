@@ -16,6 +16,7 @@ func init() {
 	for _, m := range splice.Mutations {
 		if name == m {
 			splice.SetMutation(m)
+			mutated = true
 			return
 		}
 	}
