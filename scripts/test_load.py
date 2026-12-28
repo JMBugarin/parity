@@ -281,6 +281,19 @@ class RollingTests(LocalTests):
         self.assertEqual(events, [dict(event="SIGKILL", pods=["a", "b"], before=100.5, after=100.75),
                                   dict(event="ready", started=[101.123456, 102.5])])
 
+    def test_failures(self):
+        """The document names only the errors that a cell recorded."""
+        def text(*errors):
+            restart = dict(event="restart", old=["10.0.0.7"])
+            return rolling.failures(rolling.total([dict(events=[restart], requests=[[0] * 5 + [e] for e in errors])]))
+
+        late = "TimeoutError: the stream took too long"
+        self.assertEqual(text(None, late, late, "did not finish"), "2 with `TimeoutError`, 1 with `did not finish`.")
+        self.assertEqual(text('HTTP 502: Post "http://10.0.0.7:8000/"', None), "1 with `HTTP 502`. The address of an engine "
+                         "that the restart removed is in 1 of the errors. The EKS session below had the same error.")
+        self.assertEqual(text('HTTP 502: Post "http://10.0.0.70:8000/"'),
+                         "1 with `HTTP 502`. The EKS session below had the same error.")
+
     def test_report(self):
         slot = 62_500_000
         good = [[i * slot, i * slot + 1000, i * slot + 10**9, 12_510_000, i < 2, None] for i in range(400)]

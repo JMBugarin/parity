@@ -80,17 +80,17 @@ class EvidenceTests(unittest.TestCase):
         doc = flat("e4.md")
         for line in rolling.report(RAW / "E4/kind.jsonl"):
             self.assertIn(line, doc)
-        cells = {}
-        for r in rows("E4/kind.jsonl")[1:]:
-            cell = cells.setdefault((r["action"], r["mode"], r["engine_pre_stop_s"]), [0, 0, 0])
-            for i, key in enumerate(("attempted", "completed", "resumed")):
-                cell[i] += r[key]
-        kill, plain = cells["kill", "splice", 10], cells["kill", "passthrough", 10]
-        self.assertEqual(kill[0], kill[1])
-        self.assertGreater(kill[2], 0)
-        self.assertGreater(plain[0], plain[1])
-        self.assertIn(f"lost none of {kill[0]:,} streams, and {kill[2]} of them continued", README)
-        self.assertIn(f"broke {plain[0] - plain[1]} of {plain[0]:,}", README)
+        cells = rolling.cells(RAW / "E4/kind.jsonl")
+        self.assertEqual(len(cells), len(rolling.RUNS))
+        kill, plain = cells["kill", "detsim", "splice", 10], cells["kill", "detsim", "passthrough", 10]
+        self.assertEqual(kill["failed"], 0)
+        self.assertGreater(kill["resumed"], 0)
+        self.assertGreater(plain["failed"], 0)
+        self.assertIn(f"lost none of {kill['attempted']:,} streams, and {kill['resumed']} of them continued", README)
+        self.assertIn(f"broke {plain['failed']} of {plain['attempted']:,}", README)
+        short = cells["restart", "detsim", "splice", 2]
+        self.assertIn(f"{short['failed']} of {short['attempted']:,} streams failed: {rolling.failures(short)}", doc)
+        self.assertEqual("had the same error" in doc, short["errors"]["HTTP 502"] > 0)
         for name in ("eks-cpu", "eks-cpu-fail"):
             total = {k: sum(r[k] for r in rows(f"E4/{name}.jsonl")) for k in ("attempted", "completed")}
             self.assertIn(f"{total['completed']} of {total['attempted']} streams", doc)

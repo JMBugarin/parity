@@ -3,6 +3,7 @@ import json
 import subprocess
 import sys
 import time
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
@@ -43,7 +44,7 @@ def settled(app, old):
 def restart(app):
     old = pods(app)
     kubectl("rollout", "restart", "deployment/" + app)
-    yield dict(event="restart")
+    yield dict(event="restart", old=[pod["status"]["podIP"] for pod in old.values()])
     yield from settled(app, old)
 
 
@@ -186,12 +187,30 @@ def main():
         sys.exit("A stream failed")
 
 
+def to_old_engines(row):
+    """The errors that have the address of an engine that the restart removed."""
+    old = [f"//{ip}:" for event in row["events"] for ip in event.get("old", ())]
+    return [error for *_, error in row["requests"] if error and any(ip in error for ip in old)]
+
+
 def total(runs):
     requests = [request for row in runs for request in row["requests"]]
-    failed = sum(error is not None for *_, error in requests)
-    return dict(attempted=len(requests), completed=len(requests) - failed, failed=failed,
+    errors = [error for *_, error in requests if error]
+    return dict(attempted=len(requests), completed=len(requests) - len(errors), failed=len(errors),
                 resumed=sum(request[4] > 0 for request in requests),
-                pause_ms=max(request[3] for request in requests) / 1e6)
+                pause_ms=max(request[3] for request in requests) / 1e6,
+                errors=Counter(error.split(":")[0] for error in errors),
+                to_old_engines=sum(len(to_old_engines(row)) for row in runs))
+
+
+def failures(result):
+    """What docs/e4.md says about the errors of a cell. The EKS session recorded only HTTP 502."""
+    text = ", ".join(f"{n} with `{kind}`" for kind, n in result["errors"].most_common()) + "."
+    if result["to_old_engines"]:
+        text += f" The address of an engine that the restart removed is in {result['to_old_engines']} of the errors."
+    if result["errors"]["HTTP 502"]:
+        text += " The EKS session below had the same error."
+    return text
 
 
 def cells(path):
