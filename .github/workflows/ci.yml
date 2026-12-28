@@ -8,13 +8,54 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version-file: go.mod
       - run: test -z "$(gofmt -l .)"
       - run: go vet ./... && go vet -tags parity_live ./internal/gateway
+      - run: go vet -tags parity_e1 ./... && go vet -tags parity_mutation ./...
+      - run: python3 -m unittest discover -s scripts
       - run: go test -race ./...
       - run: go test ./internal/sse -run '^$' -fuzz FuzzReader -fuzztime 20s
       - run: go build ./...
+  continuity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+      - name: Run the seeded sweep and the mutations
+        run: scripts/e1.sh "$RUNNER_TEMP"
+      - name: Create a cluster
+        run: |
+          go install sigs.k8s.io/kind@v0.33.0
+          kind create cluster --name parity-demo --wait 120s
+      - name: Interrupt an active replica
+        shell: bash
+        run: |
+          scripts/local.sh
+          kubectl --context kind-parity-demo port-forward deployment/parity-gateway 18080:8080 &
+          forward=$!
+          trap 'kill "$forward"' EXIT
+          curl --retry 15 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:18080/ready
+          for _ in 1 2 3; do
+            kubectl --context kind-parity-demo rollout status deployment/detsim --timeout=120s
+            python3 scripts/demo.py parity-demo | tee -a "$RUNNER_TEMP/interruptions.log"
+          done
+      - name: Publish the logs
+        if: always()
+        run: |
+          {
+            echo "## E1 · $GITHUB_SHA"
+            for log in schedules mutations interruptions; do
+              echo "### $log"
+              echo '```'
+              tail -n 15 "$RUNNER_TEMP/$log.log" 2>/dev/null || echo 'no log'
+              echo '```'
+            done
+          } >> "$GITHUB_STEP_SUMMARY"

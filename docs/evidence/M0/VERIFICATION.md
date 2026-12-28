@@ -11,7 +11,7 @@ Checked 2026-11-20 against the pinned releases, both from source and against a r
 | vLLM | v0.34.0 (2026-11-16) | `62d4bc3c7e33b1b6c906e233e6af2d3506c482ca` |
 | vLLM CPU image (verification) | `vllm/vllm-openai-cpu:v0.34.0`, linux/arm64 | `sha256:1640fdc27ae499572f611ffd4dc55e0b07ce97608f33566d5834c98671b115d4` |
 | tokenizers in that image | 0.23.3 | — |
-| llm-d-inference-sim | v1.2.0 (2026-11-10) | `6cc170fcec957148d3adfc7fc9125428b75d2899` |
+| llm-d-inference-sim | v1.0.2 | `6cc170fcec957148d3adfc7fc9125428b75d2899` |
 | Go | 1.27.4 | — |
 | Model (verification) | Qwen/Qwen3-0.6B, bf16 on CPU | same tokenizer as Qwen3-1.7B |
 
@@ -31,7 +31,7 @@ Command: `docker run --shm-size=2g -p 8100:8000 vllm/vllm-openai-cpu:v0.34.0 Qwe
 | Request ID can come from `X-Request-Id` | `serve/engine/serving.py` `_base_request_id` | — |
 | `sampling_params.output_kind` is set from `stream` by the generate handler, and `stop` strings make the engine hold back text (`output_text_buffer_length`) | `serving.py`, render output | yes (render returns `output_kind: 2`, `output_text_buffer_length: 1` with a stop string) |
 
-## llm-d-inference-sim v1.2.0
+## llm-d-inference-sim v1.0.2
 
 Serves `POST /inference/v1/generate` and `POST /v1/chat/completions/render` (`pkg/engine/vllm/transport.go`). Differences that matter here:
 

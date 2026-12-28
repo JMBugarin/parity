@@ -6,3 +6,5 @@
 .DS_Store
 /docs/evidence/*/raw/tmp/
 testdata/fuzz/
+
+__pycache__/

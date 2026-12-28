@@ -150,11 +150,50 @@ func NewEngine(cfg Config, up Upstream, picker Picker, obs Observer, tracer trac
 
 func (e *Engine) Config() Config { return e.cfg }
 
+// Pick charges only selection and health probes to the current recovery budget. A replica in failed has to pass a
+// health check first.
+func (e *Engine) Pick(ctx context.Context, failed []string, waited *time.Duration) (Lease, error) {
+	start := time.Now()
+	defer func() { *waited += time.Since(start) }()
+	ctx, cancel := context.WithTimeout(ctx, e.cfg.PickWait-*waited)
+	defer cancel()
+	var probed []string
+	for {
+		l, err := e.picker.PickForAttempt(ctx, failed, probed)
+		if err != nil {
+			return nil, fmt.Errorf("no replica available: %w", err)
+		}
+		if !slices.Contains(failed, l.Name()) {
+			return l, nil
+		}
+		if slices.Contains(probed, l.Name()) {
+			probed = probed[:0]
+		}
+		probe, stop := context.WithTimeout(ctx, 100*time.Millisecond)
+		err = e.up.Health(probe, l.URL())
+		stop()
+		if err == nil {
+			return l, nil
+		}
+		probed = append(probed, l.Name())
+		// A failed probe costs no retry or splice. Release the lease
+		// before sleeping so other requests can pick independently.
+		l.Release()
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("no replica recovered: %w", ctx.Err())
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
 // Readers reports running upstream reader goroutines.
 func (e *Engine) Readers() int64 { return e.inflight.Load() }
 
 // Request is one client request after rendering.
 type Request struct {
+	OnFailure   func(started time.Time, replica, reason string)
+	RenderWait  time.Duration // Time spent picking replicas before generation.
 	ID          string
 	Rendered    *upstream.Rendered
 	Model       string
@@ -225,19 +264,20 @@ type event struct {
 }
 
 type attempt struct {
-	n         int
-	lease     Lease
-	engineID  string
-	ctx       context.Context
-	cancel    context.CancelFunc
-	abandoned chan struct{}
-	once      sync.Once
-	stalled   atomic.Bool
-	span      trace.Span
-	startAt   int
-	tokens    int
-	firstAt   time.Time
-	lastAt    time.Time
+	dispatched time.Time
+	n          int
+	lease      Lease
+	engineID   string
+	ctx        context.Context
+	cancel     context.CancelFunc
+	abandoned  chan struct{}
+	once       sync.Once
+	stalled    atomic.Bool
+	span       trace.Span
+	startAt    int
+	tokens     int
+	firstAt    time.Time
+	lastAt     time.Time
 
 	verify chan verdict
 	cut    *cut
@@ -265,10 +305,11 @@ type verdict struct {
 }
 
 type session struct {
-	e   *Engine
-	req *Request
-	ctx context.Context
-	snk Sink
+	waited time.Duration
+	e      *Engine
+	req    *Request
+	ctx    context.Context
+	snk    Sink
 
 	prompt    []int
 	committed []int
@@ -297,6 +338,7 @@ type session struct {
 func (e *Engine) Run(ctx context.Context, req *Request, snk Sink) *Result {
 	s := &session{
 		e: e, req: req, ctx: ctx, snk: snk,
+		waited:  req.RenderWait,
 		prompt:  req.Rendered.TokenIDs,
 		stop:    NewStopMatcher(req.Stops, req.IncludeStop),
 		events:  make(chan event, 64),
@@ -323,7 +365,7 @@ func (s *session) remaining() int { return s.req.MaxTokens - len(s.committed) }
 
 func (s *session) run() {
 	for {
-		lease, err := s.pick()
+		lease, err := s.e.Pick(s.ctx, s.failed, &s.waited)
 		if s.ctx.Err() != nil {
 			if err == nil {
 				lease.Release()
@@ -347,39 +389,6 @@ func (s *session) run() {
 		lease.Release()
 		if done {
 			return
-		}
-	}
-}
-
-func (s *session) pick() (Lease, error) {
-	ctx, cancel := context.WithTimeout(s.ctx, s.e.cfg.PickWait)
-	defer cancel()
-	var probed []string
-	for {
-		l, err := s.e.picker.PickForAttempt(ctx, s.failed, probed)
-		if err != nil {
-			return nil, fmt.Errorf("no replica available: %w", err)
-		}
-		if !slices.Contains(s.failed, l.Name()) {
-			return l, nil
-		}
-		if slices.Contains(probed, l.Name()) {
-			probed = probed[:0]
-		}
-		probe, stop := context.WithTimeout(ctx, 100*time.Millisecond)
-		err = s.e.up.Health(probe, l.URL())
-		stop()
-		if err == nil {
-			return l, nil
-		}
-		probed = append(probed, l.Name())
-		// A failed probe costs no retry or splice. Release the lease
-		// before sleeping so other requests can pick independently.
-		l.Release()
-		select {
-		case <-ctx.Done():
-			return nil, fmt.Errorf("no replica recovered: %w", ctx.Err())
-		case <-time.After(50 * time.Millisecond):
 		}
 	}
 }
@@ -504,6 +513,7 @@ func (s *session) start(lease Lease) (*attempt, error) {
 		a.stalled.Store(true)
 		a.cancel()
 	})
+	a.dispatched = time.Now()
 	stream, err := s.e.up.Generate(actx, lease.URL(), body, hdr)
 	if err != nil {
 		watchdog.Stop()
@@ -773,6 +783,9 @@ func (s *session) accept(a *attempt, ids []int, text string, final bool) {
 	newIDs := s.tentative
 	s.tentative = nil
 	s.committed = append(s.committed, newIDs...)
+	if len(newIDs) > 0 {
+		s.waited = 0
+	}
 	a.tokens += len(newIDs)
 	s.emit(text, newIDs)
 }
@@ -816,6 +829,9 @@ func (s *session) endAttempt(a *attempt, end string) {
 	a.span.SetAttributes(attribute.String("parity.end", end), attribute.Int("parity.tokens", a.tokens))
 	if !ended(end) && end != "stop_string" {
 		a.span.SetStatus(codes.Error, end)
+		if s.req.OnFailure != nil {
+			s.req.OnFailure(a.dispatched, a.lease.Name(), end)
+		}
 	}
 	a.span.End()
 	if mut == MutNoFence {

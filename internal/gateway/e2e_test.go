@@ -22,6 +22,9 @@ import (
 
 func TestMain(m *testing.M) { goleak.VerifyTestMain(m) }
 
+// mutated is set when a deliberate bug is on. See mutation_test.go.
+var mutated bool
+
 type call struct {
 	content     string
 	maxTokens   int
@@ -116,12 +119,18 @@ func metrics(c *harness.Cluster, prefix string) []string {
 	return out
 }
 
-func checkAgainstReference(t *testing.T, c *harness.Cluster, k call) *checker.Transcript {
+func compare(t *testing.T, c *harness.Cluster, k call) (*checker.Transcript, []checker.Violation) {
 	t.Helper()
 	got := post(t, c, k)
 	want, prompt := expected(c, k)
 	decoded := checker.DetsimDecode(c.Engines[0].Vocab, prompt, got.IDs, k.stop, false)
-	if vs := checker.Check(got, want, decoded, false); len(vs) > 0 {
+	return got, checker.Check(got, want, decoded, false)
+}
+
+func checkAgainstReference(t *testing.T, c *harness.Cluster, k call) *checker.Transcript {
+	t.Helper()
+	got, vs := compare(t, c, k)
+	if len(vs) > 0 {
 		t.Fatalf("fault %q: %v\nnotes %v\nusage %+v", k.fault, vs, got.Notes, got.Usage)
 	}
 	return got
@@ -143,11 +152,13 @@ func TestFailoverFaults(t *testing.T) {
 		"1:5xx",
 		"1:cut@50",
 		"1:eof@64",
+		"1:eof@42", // Inside a character.
 		"1:err@10",
 		"1:abort@99",
+		"*:drip/1ms;1:abort@99",
 		"1:stall@40/1s",
 		"1:die@30;2:die@60",
-		"1:holdback,die@77",
+		"1:holdback,eof@77",
 		"*:chunk=3;1:die@41",
 		"1:die@1",
 		"1:die@199",

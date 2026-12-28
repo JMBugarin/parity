@@ -1,0 +1,200 @@
+Explain why the sky turns red at sunset.
+Write a Python function that merges two sorted lists.
+Describe how a suspension bridge carries its load.
+Compare TCP and QUIC for a video call.
+Tell a short story about a lighthouse keeper who finds a map.
+List the steps to sharpen a kitchen knife safely.
+What caused the fall of the Western Roman Empire?
+How does a vaccine train the immune system?
+Give a beginner's plan for running five kilometres.
+Explain compound interest with a worked example.
+Write a haiku sequence about four seasons in a desert.
+How do noise-cancelling headphones work?
+Design a database schema for a public library.
+Summarise the plot of Hamlet for a ten-year-old.
+What is the difference between weather and climate?
+Explain recursion using a real object as an analogy.
+Plan a three-day trip to Kyoto with little money.
+Why do cats purr?
+Write a polite email that asks for a deadline extension.
+How is chocolate made from cacao beans?
+Describe the life cycle of a star like the Sun.
+Write a SQL query that finds the second highest salary in each department.
+What are the arguments for and against nuclear power?
+Explain how a bill becomes law in the United States.
+Teach me the rules of chess in one page.
+How does a refrigerator move heat out of a cold space?
+Write a dialogue between a robot and its first owner.
+What makes sourdough bread rise without yeast from a packet?
+Explain the Monty Hall problem and its solution.
+Describe three famous paintings by Vermeer.
+How can a small shop reduce its electricity bill?
+Implement a least recently used cache in Go.
+What happened during the Cuban Missile Crisis?
+Explain photosynthesis at the level of molecules.
+Suggest ten names for a coffee shop near a harbour.
+How do airlines decide the price of a ticket?
+Write a bedtime story about a shy dragon.
+What is the purpose of the mitochondria?
+Compare electric cars and hydrogen cars.
+Explain how public key cryptography protects a message.
+Give advice for a first job interview.
+How do whales communicate across an ocean?
+Describe the architecture of the Alhambra.
+Write a bash script that deletes log files older than a week.
+Why is the Mona Lisa so famous?
+Explain supply and demand using the price of umbrellas.
+How do you repair a flat bicycle tyre?
+What is a black hole, and how do we detect one?
+Write a limerick about a forgetful librarian.
+Compare the French Revolution and the American Revolution.
+How does GPS find my position?
+List common mistakes in a statistical survey.
+Explain why ice floats on water.
+Write a product description for a wooden toy train.
+How does a sewing machine form a stitch?
+What are the main ideas of Stoic philosophy?
+Describe how to prune an apple tree in winter.
+Implement Dijkstra's shortest path algorithm in Java.
+Why did the dinosaurs disappear?
+Explain inflation to a group of teenagers.
+Write the opening scene of a detective novel set in Lagos.
+How do coral reefs form?
+What should a will contain, and who should write it?
+Compare Mandarin and Cantonese for a new learner.
+How does a transistor work as a switch?
+Give a recipe for lentil soup for six people.
+What is the significance of the Rosetta Stone?
+Explain the difference between a virus and a bacterium.
+Write a speech for a friend's fortieth birthday.
+How do beavers change a river?
+Explain gradient descent without using calculus.
+Describe a typical day in ancient Athens.
+What are the benefits and risks of intermittent fasting?
+Write unit tests for a function that validates email addresses.
+How do submarines control their depth?
+Explain the offside rule in football.
+What does a central bank do?
+Write a poem about an abandoned railway station.
+How is paper recycled?
+Compare the violin and the viola.
+What is dark matter, and why do physicists think it exists?
+Give a checklist for moving to a new apartment.
+How did the printing press change Europe?
+Explain the CAP theorem with a shopping cart example.
+Why do leaves change colour in autumn?
+Write a review of an imaginary restaurant on Mars.
+How do bees choose a new home for the colony?
+Describe the process of making a stained glass window.
+What is the placebo effect?
+Write a regular expression that matches ISO 8601 dates and explain it.
+How do earthquakes start?
+Explain the causes of the First World War.
+Suggest a weekly study plan for learning the guitar.
+How does a microwave oven heat food?
+What is the difference between a crocodile and an alligator?
+Write a letter from a soldier to his sister in 1917.
+Compare functional programming and object-oriented programming.
+How does the human eye see colour?
+What makes a good password policy for a company?
+Describe the water cycle to a farmer.
+How do you calculate the area of an irregular field?
+Explain how the stock market works.
+Write a fable about a fox and a mirror.
+What are the symptoms of dehydration, and how is it treated?
+How is glass made from sand?
+Explain Bayes' theorem with a medical test.
+Describe the Silk Road and the goods that moved along it.
+Write a Dockerfile for a small Flask application and explain each line.
+Why do we dream?
+How can parents talk to children about death?
+What is quantum entanglement?
+Give five ideas for a school science fair about sound.
+How did ancient Egyptians build the pyramids?
+Compare renting and buying a home.
+Explain how a jet engine produces thrust.
+Write a scene where two strangers share a taxi in the rain.
+What is the role of the United Nations Security Council?
+How do you train a puppy to sit?
+Describe how cheese is aged.
+Explain what an operating system scheduler does.
+Why is biodiversity important for agriculture?
+Write a cover letter for a museum guide position.
+How does a piano make sound?
+What are prime numbers used for?
+Explain the greenhouse effect with a simple experiment.
+Describe the festival of Diwali to someone who has never seen it.
+How do hackers use phishing, and how can staff notice it?
+Write a function that checks whether brackets in a string are balanced.
+What led to the end of apartheid in South Africa?
+How do penguins stay warm?
+Explain the rules of haiku and break them on purpose.
+Compare solar panels and wind turbines for an island.
+How do you make a simple budget for a student?
+What is a blockchain, and when is it the wrong tool?
+Describe the sound of a forest at night.
+How does the kidney filter blood?
+Explain the trolley problem and two ways to answer it.
+Write a travel guide for the inside of a human cell.
+How were the first photographs made?
+What is the difference between speed and velocity?
+Give a warm-up routine for a choir.
+Explain how a compiler turns source code into machine code.
+Why did the Titanic sink?
+Write a menu for a dinner without gluten or nuts.
+How do glaciers shape a valley?
+What are the duties of a jury?
+Describe the invention of the telephone.
+How can a town make its streets safer for cyclists?
+Explain matrix multiplication and why it matters in graphics.
+Write a conversation between Isaac Newton and Albert Einstein.
+How does yeast make beer?
+What is cognitive dissonance?
+Compare the climates of Norway and New Zealand.
+How do you tie a bowline knot?
+Explain the difference between machine learning and statistics.
+Describe a chess game as if it were a battle.
+What is the history of the bicycle?
+How do antibiotics work, and why does resistance appear?
+Write a Rust program that counts the words in a file.
+Why do some countries drive on the left?
+Explain how a lens focuses light.
+Give tips for taking photographs at night.
+How do political parties choose their candidates?
+What is the golden ratio, and where is it misused?
+Write a monologue for a clock that is always late.
+How are tunnels built under the sea?
+Explain the function of the liver.
+Compare three ways to brew coffee at home.
+What was the significance of the Magna Carta?
+How does a spider build its web?
+Design a REST API for a bicycle rental service.
+Explain why bread goes stale and how to slow it down.
+Describe the economy of the Inca Empire.
+How do you change the oil in a car?
+What is the difference between empathy and sympathy?
+Write a riddle about a river and explain the answer.
+How does the Moon cause tides?
+Explain the role of enzymes in washing powder.
+What did Ada Lovelace contribute to computing?
+Suggest a garden layout for a shady balcony.
+How do sign languages differ between countries?
+Explain how a neural network recognises a handwritten digit.
+Describe a sandstorm from the view of a camel.
+What are the main causes of deforestation?
+How do you negotiate a salary?
+Write a C program that reverses a linked list and explain it.
+Why do onions make people cry?
+Explain the structure of a sonnet and write one about rain.
+How does a heat pump work in winter?
+What was daily life like on a medieval farm?
+Compare the brains of an octopus and a dog.
+How does an airport handle a lost suitcase?
+Explain the concept of opportunity cost.
+Describe how a violin maker chooses wood.
+What are the stages of sleep?
+Write instructions for folding a paper crane.
+How do scientists estimate the age of a rock?
+Explain eventual consistency to a product manager.
+What would happen if the Earth stopped rotating?
+Give a short history of jazz.

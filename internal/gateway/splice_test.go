@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -534,8 +535,8 @@ func TestStopStringsCountAfterMinTokens(t *testing.T) {
 			}
 		},
 	}))
-	if vs := checker.Check(got, &checker.Expected{Text: "abc", IDs: []int{2, 3, 4, 5}, Finish: "stop"}, "", true); len(vs) > 0 || got.StopReason != "d" {
-		t.Fatal(vs, got.StopReason)
+	if vs := checker.Check(got, &checker.Expected{Text: "abc", IDs: []int{2, 3, 4, 5}, Finish: "stop", StopReason: "d"}, "", true); len(vs) > 0 {
+		t.Fatal(vs)
 	}
 }
 
@@ -869,6 +870,83 @@ func TestAllEnginesRestart(t *testing.T) {
 	defer checkReleased(t, g.pool)
 	if x := ask(g); x.Text != "abcd" {
 		t.Errorf("after %v: text %q, error %q", time.Since(start).Round(time.Millisecond), x.Text, x.Error)
+	}
+}
+
+// A new request waits for an engine as long as a stream does.
+type intermittent struct {
+	http.RoundTripper
+	down      atomic.Bool
+	recovered atomic.Bool
+	start     time.Time
+}
+
+func (d *intermittent) RoundTrip(r *http.Request) (*http.Response, error) {
+	if !d.down.Load() || r.URL.Path == "/health" && time.Since(d.start) >= 1300*time.Millisecond && d.recovered.CompareAndSwap(false, true) {
+		return d.RoundTripper.RoundTrip(r)
+	}
+	return nil, &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
+}
+
+func TestRequestDuringARestart(t *testing.T) {
+	for _, stage := range []string{"render", "generate", "resume"} {
+		t.Run(stage, func(t *testing.T) {
+			d := &intermittent{RoundTripper: upstream.NewTransport(upstream.Options{})}
+			d.down.Store(stage == "render")
+			g := serve(t, Config{RenderRetries: 2}, splice.Config{}, replica{rendered: upTo(4), generate: func(w http.ResponseWriter, r *http.Request) {
+				if stage == "resume" {
+					sendChunk(w, []int{2, 3}, "ab", "")
+				}
+				d.down.Store(true)
+				panic(http.ErrAbortHandler)
+			}})
+			g.up = upstream.New(upstream.Options{Transport: d})
+			g.engine = splice.NewEngine(splice.Config{MaxRetries: 2, MaxSplices: 2}, g.up, g.pool, nil, nil)
+			var logs bytes.Buffer
+			g.log = slog.New(slog.NewJSONHandler(&logs, nil))
+			d.start = time.Now()
+			x := ask(g, "X-Request-Id", "test-outage")
+			elapsed := time.Since(d.start)
+			g.engine.Wait()
+			lines := strings.Split(strings.TrimSpace(logs.String()), "\n")
+			if len(lines) != 2 {
+				t.Fatalf("want two failures, got %s", logs.String())
+			}
+			for _, line := range lines {
+				var event struct {
+					Request, Replica, Stage, Reason string
+					Started                         int64 `json:"started_ns"`
+				}
+				if json.Unmarshal([]byte(line), &event) != nil || event.Request != "test-outage" || event.Replica != "a" || event.Started < d.start.UnixNano() || event.Reason == "" || (event.Stage == "render") != (stage == "render") {
+					t.Error(line)
+				}
+			}
+			checkReleased(t, g.pool)
+			if !d.recovered.Load() || elapsed < 1900*time.Millisecond || elapsed > 2500*time.Millisecond || stage != "resume" && x.Status != 503 || stage == "resume" && (x.Text != "ab" || x.Error == "") {
+				t.Errorf("elapsed=%v status=%d text=%q error=%q", elapsed, x.Status, x.Text, x.Error)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		down   time.Duration
+		status int
+	}{{300 * time.Millisecond, 200}, {time.Minute, 503}} {
+		d := &restarting{RoundTripper: upstream.NewTransport(upstream.Options{})}
+		g := serve(t, Config{RenderRetries: 2}, splice.Config{}, replica{rendered: upTo(2), generate: func(w http.ResponseWriter, r *http.Request) {
+			sendChunk(w, []int{2, 3}, "ab", "length")
+		}})
+		g.up = upstream.New(upstream.Options{Transport: d})
+		g.engine = splice.NewEngine(splice.Config{PickWait: time.Second}, g.up, g.pool, nil, nil)
+		start := time.Now()
+		d.back.Store(start.Add(tc.down).UnixNano())
+		x := ask(g)
+		elapsed := time.Since(start)
+		g.engine.Wait()
+		checkReleased(t, g.pool)
+		if x.Status != tc.status || (x.Text == "ab") != (tc.status == 200) || elapsed > 1500*time.Millisecond {
+			t.Errorf("engines down for %v: status %d, text %q after %v, want %d", tc.down, x.Status, x.Text, elapsed, tc.status)
+		}
 	}
 }
 

@@ -1,0 +1,10 @@
+services:
+  a: &sim
+    image: parity:sim-6cc170f
+    environment:
+      POD_IP: 127.0.0.1
+    command: ["--port=8000", "--model=parity", "--max-model-len=16384", "--enable-kvcache", "--kv-cache-size=2048", "--latency-calculator=per-token", "--prefill-time-per-token=50us", "--inter-token-latency=5ms"]
+    ports: ["127.0.0.1:18201:8000"]
+  b:
+    <<: *sim
+    ports: ["127.0.0.1:18202:8000"]

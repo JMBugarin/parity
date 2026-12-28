@@ -1,14 +1,26 @@
 package checker
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/JMBugarin/parity/internal/detsim"
 )
+
+func read(events ...string) *Transcript {
+	w := httptest.NewRecorder()
+	w.Header().Set("Content-Type", "text/event-stream")
+	for _, ev := range events {
+		_, _ = w.WriteString("data: " + ev + "\n\n")
+	}
+	return Read(w.Result(), time.Now())
+}
 
 func TestStreamEndings(t *testing.T) {
 	const (
@@ -32,20 +44,43 @@ func TestStreamEndings(t *testing.T) {
 		{"two done", []string{text, stop, done, done}, "malformed"},
 		{"data after done", []string{text, stop, done, usage}, "malformed"},
 	} {
-		w := httptest.NewRecorder()
-		w.Header().Set("Content-Type", "text/event-stream")
-		for _, ev := range c.events {
-			_, _ = w.WriteString("data: " + ev + "\n\n")
-		}
-		got := Read(w.Result(), time.Now())
 		var kinds []string
-		for _, v := range Check(got, nil, "", true) {
+		for _, v := range Check(read(c.events...), nil, "", true) {
 			if v.Kind != "usage_mismatch" {
 				kinds = append(kinds, v.Kind)
 			}
 		}
 		if strings.Join(kinds, ",") != c.kinds {
 			t.Errorf("%s: got %v, want %q", c.name, kinds, c.kinds)
+		}
+	}
+}
+
+// TestUsageAndStopReason changes one field of a correct answer at a time.
+func TestUsageAndStopReason(t *testing.T) {
+	const (
+		text   = `{"choices":[{"delta":{"content":"a"},"token_ids":[2]}]}`
+		stop   = `{"choices":[{"delta":{},"finish_reason":"stop","stop_reason":"b"}]}`
+		length = `{"choices":[{"delta":{},"finish_reason":"length"}]}`
+		usage  = `{"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}}`
+	)
+	byStop := &Expected{Text: "a", IDs: []int{2}, Finish: "stop", StopReason: "b", PromptTokens: 3}
+	atLimit := &Expected{Text: "a", IDs: []int{2}, Finish: "length", PromptTokens: 3}
+	for _, c := range []struct {
+		name, finish, usage string
+		want                *Expected
+		kind                string
+	}{
+		{"stop string", stop, usage, byStop, ""},
+		{"token limit", length, usage, atLimit, ""},
+		{"total of zero", stop, strings.Replace(usage, ":4", ":0", 1), byStop, "usage_mismatch"},
+		{"another stop string", strings.Replace(stop, `"b"`, `"c"`, 1), usage, byStop, "stop_mismatch"},
+		{"no stop string", strings.Replace(stop, `"b"`, "null", 1), usage, byStop, "stop_mismatch"},
+		{"stop string at the limit", strings.Replace(stop, `"stop"`, `"length"`, 1), usage, atLimit, "stop_mismatch"},
+	} {
+		vs := Check(read(text, c.finish, c.usage, "[DONE]"), c.want, "a", false)
+		if c.kind == "" && len(vs) > 0 || c.kind != "" && (len(vs) != 1 || vs[0].Kind != c.kind) {
+			t.Errorf("%s: got %v, want %q", c.name, vs, c.kind)
 		}
 	}
 }
@@ -100,10 +135,26 @@ func TestStopCut(t *testing.T) {
 	}
 }
 
+// TestRollingAnswer calculates the answer that the client of E4 expects.
+func TestRollingAnswer(t *testing.T) {
+	m := detsim.New(detsim.Config{Seed: 1})
+	prompt := m.Vocab.ChatPrompt([]detsim.Message{{Role: "user", Content: "Parity E4"}})
+	e := DetsimExpected(m.Model, prompt, 128, detsim.Sampling{IgnoreEOS: true}, nil, false)
+	ids := strings.Join(strings.Fields(fmt.Sprint(e.IDs)), ", ")
+	answer := fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%d %s %s", e.PromptTokens, ids, e.Text))))
+	client, err := os.ReadFile("../../deploy/rolling/client.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(e.IDs) != 128 || !strings.Contains(string(client), `ANSWER = "`+answer+`"`) {
+		t.Errorf("client.py does not have the answer with %d prompt and %d answer tokens: %s", e.PromptTokens, len(e.IDs), answer)
+	}
+}
+
 func TestRequestedIDsMissing(t *testing.T) {
 	w := httptest.NewRecorder()
 	w.Header().Set("Content-Type", "text/event-stream")
-	w.WriteString("data: " + `{"choices":[{"finish_reason":"tool_calls"}],"usage":{"completion_tokens":1}}` + "\n\ndata: [DONE]\n\n")
+	w.WriteString("data: " + `{"choices":[{"finish_reason":"tool_calls"}],"usage":{"completion_tokens":1,"total_tokens":1}}` + "\n\ndata: [DONE]\n\n")
 	got := Check(ReadIDs(w.Result(), time.Now()), nil, "", true)
 	if len(got) != 2 || got[0].Kind != "bad_finish" || got[1].Kind != "usage_mismatch" {
 		t.Fatal(got)

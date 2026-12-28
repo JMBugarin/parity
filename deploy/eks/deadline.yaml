@@ -1,0 +1,104 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Independent time limit for the disposable Parity CPU experiment in us-east-2
+Parameters:
+  AlarmAt:
+    Type: String
+    Description: UTC, for example 2026-12-28T04:00:00. The topic gets the warning at this time.
+  NodesAt:
+    Type: String
+    Description: UTC. From this time, delete the node group every 15 minutes.
+  ClusterAt:
+    Type: String
+    Description: UTC. From this time, delete the cluster every 15 minutes.
+  StopAt:
+    Type: String
+    Description: UTC. End of the deletions. Do not use the cluster name again before this time.
+  Topic:
+    Type: String
+    Description: ARN of an SNS topic with a confirmed subscription
+Resources:
+  Group:
+    Type: AWS::Scheduler::ScheduleGroup
+    Properties:
+      Name: parity-e4-cpu
+  Execution:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: scheduler.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+                aws:SourceArn: !GetAtt Group.Arn
+      Policies:
+        - PolicyName: retire-parity-e4-cpu
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: eks:DeleteNodegroup
+                Resource: !Sub 'arn:aws:eks:us-east-2:${AWS::AccountId}:nodegroup/parity-e4-cpu/workers/*'
+              - Effect: Allow
+                Action: eks:DeleteCluster
+                Resource: !Sub 'arn:aws:eks:us-east-2:${AWS::AccountId}:cluster/parity-e4-cpu'
+              - Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    cloudwatch:namespace: Parity/E4
+  Alarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: parity-e4-cpu-age
+      AlarmDescription: CPU experiment has reached the teardown warning deadline
+      Namespace: Parity/E4
+      MetricName: DeadlineReached
+      Statistic: Maximum
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      EvaluationPeriods: 1
+      Period: 300
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref Topic]
+  Marker:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      GroupName: !Ref Group
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      ScheduleExpression: !Sub 'at(${AlarmAt})'
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:cloudwatch:putMetricData
+        RoleArn: !GetAtt Execution.Arn
+        Input: '{"Namespace":"Parity/E4","MetricData":[{"MetricName":"DeadlineReached","Value":1}]}'
+  RetireWorkers:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      GroupName: !Ref Group
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      ScheduleExpression: rate(15 minutes)
+      StartDate: !Sub '${NodesAt}Z'
+      EndDate: !Sub '${StopAt}Z'
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:eks:deleteNodegroup
+        RoleArn: !GetAtt Execution.Arn
+        Input: '{"ClusterName":"parity-e4-cpu","NodegroupName":"workers"}'
+        RetryPolicy: {MaximumRetryAttempts: 0}
+  RetireCluster:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      GroupName: !Ref Group
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      # EKS refuses to delete a cluster that still has nodes, so one call is not enough.
+      ScheduleExpression: rate(15 minutes)
+      StartDate: !Sub '${ClusterAt}Z'
+      EndDate: !Sub '${StopAt}Z'
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:eks:deleteCluster
+        RoleArn: !GetAtt Execution.Arn
+        Input: '{"Name":"parity-e4-cpu"}'
+        RetryPolicy: {MaximumRetryAttempts: 0}

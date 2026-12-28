@@ -24,7 +24,7 @@ Code: `internal/gateway` (HTTP), `internal/splice` (per-request state), `interna
 ## Request lifecycle
 
 1. **Validate.** A body that is not a JSON object, `n > 1`, beam search and logprobs are rejected with 400. A body over 8 MiB gets 413, and one that does not arrive in time gets 408.
-2. **Render once.** The client body goes to `POST /v1/chat/completions/render` on any replica, with `stream: false`. The result has the prompt token IDs and the resolved `sampling_params` (`max_tokens`, `stop`, temperature, seed). A failed render is retried on another replica; a 4xx is returned to the client.
+2. **Render once.** The client body goes to `POST /v1/chat/completions/render` on any replica, with `stream: false`. The result has the prompt token IDs and the resolved `sampling_params` (`max_tokens`, `stop`, temperature, seed). A failed render is retried on another replica; a 4xx is returned to the client. llm-d's simulator returns only the token IDs. The gateway then takes the sampling parameters from the request, and answers 400 if the request has a field that it cannot carry over.
 3. **Attempts.** Each attempt is one `POST /inference/v1/generate` with `stream: true`, `output_mode: "text"`, `stream_options.include_usage`, and:
    - `token_ids` = prompt ++ committed tokens;
    - `max_tokens` = original − committed, `min_tokens` reduced the same way;
@@ -74,7 +74,7 @@ The gateway retires idle HTTP connections after four seconds. Configure vLLM wit
 
 The **stall timeout** is 10× the replica's inter-token p99 (rolling 512 gaps), clamped to `[--stall-min, --stall-max]` (100 ms – 2 s), and `--stall-max` until 32 gaps have been seen. The first token has `--first-token-timeout` (30 s) from dispatch, response headers included, since prefill of a long prompt is not a stall. The watchdog runs only while the reader is waiting on the network, not while the session is blocked writing to a slow client, so client backpressure cannot cause a false stall.
 
-**Recovery.** Before reusing a replica that failed this request, the gateway requires HTTP 200 from `/health`. Each probe has a 100 ms timeout. A failed probe releases the lease and moves that replica behind all unprobed candidates, including temporarily ejected ones, for this recovery round. The gateway waits 50 ms and picks again within the same `PickWait` (two seconds by default) and request deadline. Probes consume no attempt budget. Replicas that have yet to fail this request receive no extra probe.
+**Recovery.** Before reusing a replica that failed this request, in `render` or in an attempt, the gateway requires HTTP 200 from `/health`. Each probe has a 100 ms timeout. A failed probe releases the lease and moves that replica behind all unprobed candidates, including temporarily ejected ones, for this recovery round. The gateway waits 50 ms and picks again within the same `PickWait` (two seconds by default) and request deadline. Probes consume no attempt budget. Replicas that have yet to fail this request receive no extra probe.
 
 **Budgets.** At most `--max-retries` (2) retries before the first committed token and `--max-splices` (2) splices after it. Zero turns either off. A structured output gets no splice, because vLLM would start its grammar again and a second document would follow the first part. A spent budget ends the stream with an SSE error event (or an HTTP error if nothing was sent). So does a failure after the last allowed token, because whether the engine meant `stop` or `length` is then unknown. Nothing is resent after a normal end. A stream on a draining replica stays there if its budget is spent or no other replica is up.
 
@@ -84,11 +84,13 @@ The **stall timeout** is 10× the replica's inter-token p99 (rolling 512 gaps), 
 
 Every attempt has its own reader goroutine, which forwards chunks tagged with the attempt number into the session's single event channel. The session drops chunks from any attempt but the current one. Abandoning an attempt cancels its HTTP request (vLLM aborts requests whose client disconnects) and, depending on the reason:
 
-- `stall`, `drain`: `POST /inference/v1/abort_requests` to the old replica, awaited for at most `--abort-timeout` (250 ms) **before** the new attempt starts. A slow replica that was only stalling would otherwise keep generating, and its late chunks are exactly the duplicates fencing exists for.
+- `stall`, `drain`: `POST /inference/v1/abort_requests` to the old replica, awaited for at most `--abort-timeout` (250 ms) **before** the new attempt starts. A slow replica that was only stalling would otherwise keep generating.
 - `reset`, `eof`, `overrun`, `verify`: the same abort in the background. For the first two, a middlebox may have cut a connection to a live engine.
 - stop string matched, client cancelled, deadline passed: abort in the background; the request is over.
 
 A finished attempt's reader drains the rest of the body (usage and `[DONE]`) so the connection is reused.
+
+The fence is for events that arrive after their attempt has ended: chunks of a draining replica that are already in the channel, and the `[DONE]` after a `finish_reason` of `abort`. A stalled attempt sends nothing more, because the watchdog has cancelled its request.
 
 ## Stop strings
 
@@ -99,6 +101,20 @@ Engines get `stop_token_ids` only. The gateway's `StopMatcher` sees the committe
 - `prompt_tokens` is the original prompt.
 - `completion_tokens` is the number of committed tokens sent, through the chunk that completed a stop string.
 - `usage.parity.reprefill_tokens` is the sum of the prompt lengths of every attempt after the first (prompt + committed at that point): the extra prefill failover cost.
+
+## Deliberate bugs
+
+The build tag `parity_mutation` adds seven bugs, one for each rule below. They show that the tests can see a broken rule. `scripts/mutations.sh` reads this table: with the bug, the checker must give this report for this fixture, and streams of the seeded sweep must break a rule.
+
+| Bug | Rule that it breaks | Fixture | Report |
+|---|---|---|---|
+| `resume-off-by-one` | The resume prompt holds every committed token. Without the last one, the new replica sends it again. | `1:eof@64` | `duplicated: token 63` |
+| `no-fence` | Events of an ended attempt are dropped. If not, the `[DONE]` of the aborted attempt also ends the second one. A third attempt starts while the second still sends, so tokens can repeat, and the abort of the second then ends the stream. | `*:drip/1ms;1:abort@99` | `gave up after 2 failovers: engine finished with "abort"` |
+| `naive-text` | A token inside a character is not committed. If it is, the new replica sends the prompt to the client. | `1:eof@42` | `whileuser\na story about 🦊` |
+| `stop-per-attempt` | The stop matcher keeps its text across attempts. If not, a stop string across the splice does not stop the stream. | `1:eof@31` | `extra_tokens: 88 tokens past the expected 32` |
+| `max-tokens-unreduced` | `max_tokens` is reduced by the committed tokens. If not, the new replica sends more tokens than the request allows. | `1:eof@64` | `replica sent 1 tokens with 0 left` |
+| `usage-last-attempt` | Usage counts the tokens of all attempts. | `1:eof@64` | `completion_tokens 136 but 200 token ids sent` |
+| `no-missing-suffix` | Text that the old replica held back is sent after the splice. If not, a word is missing. | `1:holdback,eof@77` | `got "same語 end in number move their hou" want "same語 end head in number move thei"` |
 
 ## Balancing and health
 

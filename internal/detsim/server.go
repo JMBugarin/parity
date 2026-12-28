@@ -41,7 +41,10 @@ type Config struct {
 	// a character; the default reproduces vLLM v0.34.0.
 	FixedDetok   bool
 	DefaultFault string
-	Logger       *slog.Logger
+	// RefuseDerender counts down the /v1/completions/derender calls that get a 503.
+	// Replicas can share it.
+	RefuseDerender *atomic.Int64
+	Logger         *slog.Logger
 }
 
 // Server serves one replica.
@@ -171,7 +174,12 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, "detsim_faults_total %d\n", st.Faults.Load())
 	fmt.Fprintf(w, "detsim_generation_tokens_total %d\n", st.Tokens.Load())
 	fmt.Fprintf(w, "detsim_prompt_tokens_total %d\n", st.PromptTokens.Load())
-	fmt.Fprintf(w, "detsim_prefix_cache_hit_tokens_total %d\n", st.CachedTokens.Load())
+	queries := int64(0)
+	if s.cfg.CacheBlocks > 0 {
+		queries = st.PromptTokens.Load()
+	}
+	fmt.Fprintf(w, "vllm:prefix_cache_queries_total{model_name=%q} %d\n", s.cfg.ModelName, queries)
+	fmt.Fprintf(w, "vllm:prefix_cache_hits_total{model_name=%q} %d\n", s.cfg.ModelName, st.CachedTokens.Load())
 	d := 0
 	if s.draining.Load() {
 		d = 1
@@ -218,6 +226,10 @@ type decodeWindow struct {
 }
 
 func (s *Server) handleDerender(w http.ResponseWriter, r *http.Request) {
+	if n := s.cfg.RefuseDerender; n != nil && n.Add(-1) >= 0 {
+		writeError(w, http.StatusServiceUnavailable, "injected derender failure")
+		return
+	}
 	var req struct {
 		Model  string
 		Prompt []int         `json:"prompt_token_ids"`
@@ -944,7 +956,26 @@ func reset(w http.ResponseWriter) {
 		panic(http.ErrAbortHandler)
 	}
 	if tc, ok := conn.(*net.TCPConn); ok {
+		settle(tc)
 		_ = tc.SetLinger(0)
 	}
 	_ = conn.Close()
+}
+
+// settle waits until the peer has every byte. Without it, Linux throws away what
+// is still in the send queue, so the stream ends some tokens early. macOS loses
+// the reset itself, and the peer waits for more.
+func settle(c *net.TCPConn) {
+	rc, err := c.SyscallConn()
+	if err != nil {
+		return
+	}
+	for range 1000 {
+		left := 0
+		_ = rc.Control(func(fd uintptr) { left = unsent(fd) })
+		if left == 0 {
+			return
+		}
+		time.Sleep(50 * time.Microsecond)
+	}
 }

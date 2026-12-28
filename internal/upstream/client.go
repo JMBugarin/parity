@@ -205,6 +205,11 @@ func (c *Client) Render(ctx context.Context, base string, chatBody []byte, hdr h
 	if err != nil {
 		return nil, &Error{Kind: KindDecode, Err: err}
 	}
+	if sp := r.Raw["sampling_params"]; len(sp) == 0 || string(sp) == "null" {
+		if err := r.carryOver(chatBody); err != nil {
+			return nil, &Error{Kind: KindStatus, Status: http.StatusBadRequest, Msg: err.Error()}
+		}
+	}
 	return r, nil
 }
 
