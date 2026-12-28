@@ -9,6 +9,7 @@ import (
 	"os"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -107,6 +108,7 @@ func TestDerenderContract(t *testing.T) {
 			t.Error("accepted", bad)
 		}
 	}
+	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
 		json.NewDecoder(r.Body).Decode(&body)
@@ -114,17 +116,24 @@ func TestDerenderContract(t *testing.T) {
 		if body["stream"] != true || params["prompt"] != "-" || params["skip_special_tokens"] != false || params["spaces_between_special_tokens"] != false {
 			t.Error(body)
 		}
-		if state, ok := body["stream_state"]; ok {
+		state, ok := body["stream_state"]
+		if ok != (calls.Add(1) == 2) {
+			t.Error("expected state only on the second request", body)
+		}
+		if ok {
 			if body["prompt_token_ids"] != nil || state.(map[string]any)["extra"] != float64(42) {
 				t.Error(body)
 			}
-		} else if len(body["prompt_token_ids"].([]any)) != 16 {
+		} else if tail, ok := body["prompt_token_ids"].([]any); !ok || len(tail) != 16 || tail[0] != float64(4) || tail[15] != float64(19) {
 			t.Error(body)
 		}
 		w.Write([]byte(valid))
 	}))
 	defer srv.Close()
 	req := DerenderRequest{Prompt: make([]int, 20), Rendered: &Rendered{Sampling: map[string]json.RawMessage{"skip_special_tokens": []byte("false"), "spaces_between_special_tokens": []byte("false")}}}
+	for i := range req.Prompt {
+		req.Prompt[i] = i
+	}
 	for range 2 {
 		got, err := New(Options{}).Derender(t.Context(), srv.URL, req)
 		if err != nil {
