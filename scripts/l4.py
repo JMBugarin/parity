@@ -181,7 +181,7 @@ def events(response):
             if line[5:].strip() == b"[DONE]":
                 return
             event = json.loads(line[5:])
-            if event.get("error"):
+            if event.get("error") is not None:
                 raise RuntimeError(event["error"])
             yield event
     raise ValueError("missing [DONE]")

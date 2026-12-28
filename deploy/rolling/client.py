@@ -25,8 +25,8 @@ def stream():
             if line[5:].strip() == b"[DONE]":
                 break
             event = json.loads(line[5:])
-            if event.get("error"):
-                raise ValueError(event["error"]["message"])
+            if (error := event.get("error")) is not None:
+                raise ValueError(error.get("message") or f"error {error}")
             usage = event.get("usage") or usage
             for choice in event["choices"]:
                 text += choice["delta"].get("content") or ""

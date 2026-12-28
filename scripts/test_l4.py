@@ -74,6 +74,7 @@ class ComparisonTests(unittest.TestCase):
             (chunk * 159 + done, "incomplete"),
             (chunk * 161 + done, "incomplete"),
             (b'data: {"error": {"message": "gave up"}}\n\n' + done, "gave up"),
+            (b'data: {"error": {}}\n\n' + chunk * 160 + done, "{}"),
         ):
             with (
                 patch.object(l4, "request", return_value=io.BytesIO(body)),
