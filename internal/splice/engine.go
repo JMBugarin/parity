@@ -10,11 +10,14 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -238,7 +241,15 @@ type attempt struct {
 
 	verify     chan verdict
 	verifyDone bool
-	midChar    bool
+	cut        *cut
+}
+
+// cut is the state of a resume inside a character. It is nil once the replica's
+// text can be used as it is.
+type cut struct {
+	chars int    // in the prompt after the text sent, with replacement characters
+	sent  string // before the resume
+	raw   string // the replica's text since the resume
 }
 
 func (a *attempt) abandon() {
@@ -254,7 +265,7 @@ func (a *attempt) release() {
 
 type verdict struct {
 	missing  string
-	midChar  bool
+	cut      int
 	conflict bool
 	err      error
 }
@@ -679,9 +690,9 @@ func (s *session) handle(a *attempt, ev event) (done, next bool) {
 			return true, true
 		}
 	}
-	if a.midChar && text != "" {
+	if a.cut != nil && (text != "" || final) {
 		var err error
-		if text, err = s.repairMidChar(a, ids, text); err != nil {
+		if text, err = s.repairCut(a, ids, text, finish); err != nil {
 			return s.failover(a, "verify", err), true
 		}
 	}
@@ -877,15 +888,36 @@ func (s *session) verifyText(a *attempt, committed []int, sent string) {
 }
 
 func judge(decoded, sent string) verdict {
-	if decoded == sent {
-		return verdict{}
+	rest, inside := after(decoded, sent), endsInside(decoded)
+	switch {
+	case inside && len(rest) == 1:
+		return verdict{cut: max(1, utf8.RuneCountInString(rest[0]))}
+	case inside:
+		return verdict{conflict: true, cut: 1}
+	case len(rest) == 0:
+		return verdict{conflict: true}
 	}
-	if strings.HasPrefix(decoded, sent) {
-		rest := decoded[len(sent):]
-		trimmed := strings.TrimRight(rest, "\uFFFD")
-		return verdict{missing: trimmed, midChar: len(trimmed) != len(rest)}
+	return verdict{missing: rest[len(rest)-1]}
+}
+
+// special matches the name of a special token, such as <|im_end|>. vLLM leaves
+// it out of the text it streams, but /detokenize does not.
+var special = regexp.MustCompile(`<[^<>\s]+>|\[[^\[\]\s]+\]`)
+
+// after returns what a decoded text has after the text sent. There are two
+// answers if that part has a name which may be a special token or plain text,
+// and none if the texts differ.
+func after(decoded, sent string) []string {
+	rest, ok := strings.CutPrefix(decoded, sent)
+	if !ok {
+		if rest, ok = strings.CutPrefix(special.ReplaceAllString(decoded, ""), sent); !ok {
+			return nil
+		}
 	}
-	return verdict{conflict: true, midChar: strings.HasSuffix(decoded, "\uFFFD")}
+	if plain := special.ReplaceAllString(rest, ""); plain != rest {
+		return []string{rest, plain}
+	}
+	return []string{rest}
 }
 
 // applyVerdict sends text the old replica held back. It returns an error if
@@ -899,48 +931,99 @@ func (s *session) applyVerdict(a *attempt, v verdict) error {
 	case v.conflict:
 		s.e.obs.Reconciled("conflict")
 		s.e.obs.Violation("text_conflict")
-		if v.midChar {
+		if v.cut > 0 {
 			return errors.New("resume point is inside a character and its text does not match")
 		}
-	default:
-		if v.missing != "" {
-			s.e.obs.Reconciled("missing_suffix")
-			if mut != MutNoMissingSuffix {
-				s.emit(v.missing, nil)
-			}
-		}
-		if v.midChar {
-			s.e.obs.Reconciled("mid_char")
-			a.midChar = true
+	case v.cut > 0:
+		s.e.obs.Reconciled("mid_char")
+		a.cut = &cut{chars: v.cut, sent: s.text.String()}
+	case v.missing != "":
+		s.e.obs.Reconciled("missing_suffix")
+		if mut != MutNoMissingSuffix {
+			s.emit(v.missing, nil)
 		}
 	}
 	return nil
 }
 
-// repairMidChar gives the text that replaces the first text chunk after a
-// resume that began inside a character. vLLM's detokenizer sends the whole
-// prompt there and is normal again after it. The new text is the decode of the
-// committed tokens, as far as the engine has released it.
-func (s *session) repairMidChar(a *attempt, ids []int, text string) (string, error) {
-	a.midChar = false
-	all := append(append(append([]int(nil), s.committed...), s.tentative...), ids...)
-	d, err := s.decodeOutput(a.ctx, a.lease, all)
+// repairCut gives the text to send for a chunk after a resume inside a
+// character. The replica's own text can be wrong there, so it only tells how
+// much of the decoded text is out.
+func (s *session) repairCut(a *attempt, ids []int, text, finish string) (string, error) {
+	c := a.cut
+	c.raw += text
+	final := finish == "stop" || finish == "length"
+	all := slices.Concat(s.committed, s.tentative, ids)
+	if finish == "stop" {
+		all = all[:len(all)-1] // vLLM does not send the text of a stop token.
+	}
+	decoded, err := s.wholeText(a, all)
 	if err != nil {
 		s.e.obs.Reconciled("verify_error")
 		return "", fmt.Errorf("could not repair the resume point: %w", err)
 	}
-	sent := s.text.String()
-	if fresh, ok := strings.CutPrefix(d, sent); ok {
-		for end := len(fresh); end >= 0; end-- {
-			before, ok := strings.CutSuffix(text, fresh[:end])
-			if ok && (strings.HasSuffix(sent, before) || strings.HasSuffix(before, sent)) {
-				return fresh[:end], nil
+	since := s.text.String()[len(c.sent):]
+	var fits []string
+	for _, want := range after(decoded, c.sent) {
+		for _, r := range c.readings(want) {
+			if strings.HasPrefix(r, since) && (r == want || !final) && !slices.Contains(fits, r) {
+				fits = append(fits, r)
 			}
 		}
 	}
-	s.e.obs.Violation("text_conflict")
-	return "", errors.New("could not repair the resume point: its text does not match")
+	if len(fits) == 0 || final && len(fits) > 1 {
+		s.e.obs.Violation("text_conflict")
+		return "", errors.New("could not repair the resume point: its text does not match")
+	}
+	if len(fits) == 1 {
+		a.cut = nil
+	}
+	// Send what all readings share. A later chunk or the finish decides.
+	out := fits[0]
+	for _, r := range fits[1:] {
+		for !strings.HasPrefix(r, out) {
+			out = out[:len(out)-1]
+		}
+	}
+	return out[len(since):], nil
 }
+
+// readings returns the parts of want, the decoded text after a resume, that the
+// replica's text can stand for. vLLM's fast detokenizer sends the whole prompt
+// first. The slow one leaves out what the prompt has after the text sent.
+func (c *cut) readings(want string) (out []string) {
+	chars := 0
+	for i := range want + "." {
+		if chars <= c.chars && strings.HasPrefix(want[i:], c.raw) {
+			out = append(out, want[:i+len(c.raw)])
+		}
+		if before, ok := strings.CutSuffix(c.raw, want[:i]); ok && i > 0 && strings.HasSuffix(before, c.sent) {
+			out = append(out, want[:i])
+		}
+		chars++
+	}
+	return out
+}
+
+// wholeText decodes the tokens up to the last one that ends a character, which
+// is how far vLLM sends text. The limit only bounds the calls: one to three are
+// normal.
+func (s *session) wholeText(a *attempt, ids []int) (string, error) {
+	const limit = 32
+	for n := len(ids); n > 0; n-- {
+		if len(ids)-n == limit {
+			return "", fmt.Errorf("the last %d tokens end inside a character", limit)
+		}
+		d, err := s.decodeOutput(a.ctx, a.lease, ids[:n])
+		if err != nil || !endsInside(d) {
+			return d, err
+		}
+	}
+	return "", nil
+}
+
+// endsInside reports whether a decoded text stops inside a character.
+func endsInside(s string) bool { return strings.HasSuffix(s, "\uFFFD") }
 
 // decodeOutput detokenizes output tokens in the context of the prompt's
 // tail, so tokenizers that drop a leading space at the start of a sequence

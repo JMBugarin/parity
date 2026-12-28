@@ -1,6 +1,7 @@
 package splice
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -65,22 +66,57 @@ func TestStopMatcherNeverReleasesAStopPrefix(t *testing.T) {
 }
 
 func TestJudge(t *testing.T) {
-	if v := judge("abc", "abc"); v != (verdict{}) {
-		t.Fatalf("equal: %+v", v)
+	for _, c := range []struct {
+		decoded, sent string
+		want          verdict
+	}{
+		{"abc", "abc", verdict{}},
+		{"abcdef", "abc", verdict{missing: "def"}},
+		{"abc<|im_end|>", "abc", verdict{}},
+		{"abcd</s>[TOOL_CALLS]", "abc", verdict{missing: "d"}},
+		{"abc <b c>", "abc", verdict{missing: " <b c>"}},
+		{"a<|x|>bc", "abc", verdict{}},
+		{"a<|x|>bcd", "abc", verdict{missing: "d"}},
+		{"a<b>cd", "a<b>c", verdict{missing: "d"}},
+		{"abc\uFFFD", "abc", verdict{cut: 1}},
+		{"abcd\uFFFD\uFFFD", "abc", verdict{cut: 3}},
+		{"abc\uFFFD", "abc\uFFFD", verdict{cut: 1}},
+		{"a<|x|>bc\uFFFD", "abc", verdict{cut: 1}},
+		{"abc<|x|> \uFFFD", "abc", verdict{cut: 1, conflict: true}},
+		{"xyz", "abc", verdict{conflict: true}},
+		{"xyz\uFFFD", "abc", verdict{cut: 1, conflict: true}},
+	} {
+		if got := judge(c.decoded, c.sent); got != c.want {
+			t.Errorf("judge(%q, %q) = %+v, want %+v", c.decoded, c.sent, got, c.want)
+		}
 	}
-	if v := judge("abcdef", "abc"); v.missing != "def" || v.midChar {
-		t.Fatalf("missing: %+v", v)
+}
+
+func TestReadings(t *testing.T) {
+	for _, c := range []struct {
+		raw, want string
+		chars     int
+		out       []string
+	}{
+		{"🦊b", "🦊b", 1, []string{"🦊b"}},
+		{"🦊", "🦊b", 1, []string{"🦊"}},
+		{"user a🦊b", "🦊b", 1, []string{"🦊b"}},
+		{"user a🦊", "🦊b", 1, []string{"🦊"}},
+		{"user x🦊b", "🦊b", 1, nil},
+		{"user a", "🦊b", 1, nil},
+		{"b", "🦊b", 1, []string{"🦊b"}},
+		{" b", " 🦊 b", 2, []string{" 🦊 b"}},
+		{"c", "🦊bc", 1, nil},
+		{"x", "🦊b", 1, nil},
+		{"", "🦊b", 1, []string{"", "🦊"}},
+		{"🦊", "🦊🦊", 1, []string{"🦊", "🦊🦊"}},
+	} {
+		got := (&cut{chars: c.chars, sent: "a", raw: c.raw}).readings(c.want)
+		if !slices.Equal(got, c.out) {
+			t.Errorf("%q as part of %q: got %q, want %q", c.raw, c.want, got, c.out)
+		}
 	}
-	if v := judge("abc�", "abc"); v.missing != "" || !v.midChar {
-		t.Fatalf("mid-char: %+v", v)
-	}
-	if v := judge("abcd�", "abc"); v.missing != "d" || !v.midChar {
-		t.Fatalf("both: %+v", v)
-	}
-	if v := judge("xyz", "abc"); !v.conflict || v.midChar {
-		t.Fatalf("conflict: %+v", v)
-	}
-	if v := judge("xyz\uFFFD", "abc"); !v.conflict || !v.midChar {
-		t.Fatalf("conflict, mid-char: %+v", v)
+	if got := (&cut{chars: 1, sent: "🦊", raw: "🦊🦊🦊"}).readings("🦊🦊"); !slices.Equal(got, []string{"🦊", "🦊🦊"}) {
+		t.Errorf("repeated after the whole prompt: got %q", got)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,9 +14,11 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/JMBugarin/parity/internal/balance"
 	"github.com/JMBugarin/parity/internal/checker"
+	"github.com/JMBugarin/parity/internal/detsim"
 	"github.com/JMBugarin/parity/internal/obs"
 	"github.com/JMBugarin/parity/internal/splice"
 	"github.com/JMBugarin/parity/internal/upstream"
@@ -169,6 +172,249 @@ func TestRecordedPartialCharacter(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+// slowDetokenizer is detokenize_incrementally of vLLM v0.34.0. It compares
+// lengths, so it drops the end of a character that began in the prompt.
+func slowDetokenizer(v *detsim.Vocab, prompt []int) func(int) string {
+	tokens := slices.Clone(prompt[max(0, len(prompt)-7):])
+	read := len(tokens)
+	prefix := max(read-5, 0)
+	return func(id int) string {
+		tokens = append(tokens, id)
+		before, now := []rune(v.Decode(tokens[prefix:read], true)), []rune(v.Decode(tokens[prefix:], true))
+		if len(now) <= len(before) || now[len(now)-1] == utf8.RuneError {
+			return ""
+		}
+		prefix, read = read, len(tokens)
+		return string(now[len(before):])
+	}
+}
+
+type inMemory struct{ http.Handler }
+
+func (h inMemory) RoundTrip(r *http.Request) (*http.Response, error) {
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	return w.Result(), nil
+}
+
+// TestResumeInsideCharacters stops random answers twice, after random tokens
+// and in chunks of random size. The tokens are random pieces of the text, so
+// most of them hold parts of characters. The client must get what an
+// uninterrupted replica sends. A late replica sends text some chunks after its
+// tokens.
+func TestResumeInsideCharacters(t *testing.T) {
+	alphabets := [][]string{{"🦊"}, {"🦊", "🦊", "a"}, {"é", "日", " 🦊", "a", "\n"}}
+	fast := func(v *detsim.Vocab, p []int) func(int) string { return detsim.NewDecodeStream(v, p, true, false).Step }
+	fixed := func(v *detsim.Vocab, p []int) func(int) string { return detsim.NewDecodeStream(v, p, true, true).Step }
+	for name, start := range map[string]func(*detsim.Vocab, []int) func(int) string{
+		"fast": fast, "fixed": fixed, "slow": slowDetokenizer,
+		"late fast": fast, "late fixed": fixed, "late slow": slowDetokenizer,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			v := detsim.NewVocab()
+			var prompt, ids, chunk, cuts []int
+			var finish string
+			var delay int
+			send := func(w http.ResponseWriter, r *http.Request) {
+				var in struct {
+					TokenIDs []int `json:"token_ids"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&in)
+				at, attempt := len(in.TokenIDs)-len(prompt), int(r.Header.Get("X-Parity-Attempt")[0]-'1')
+				stop, step := len(ids), start(v, in.TokenIDs)
+				if attempt < len(cuts) {
+					stop = min(at+cuts[attempt], len(ids)-1)
+				}
+				held := make([]string, delay)
+				for i := 0; at < stop; i++ {
+					end := min(at+chunk[i%len(chunk)], stop)
+					text := ""
+					for k := at; k < end; k++ {
+						if k < len(ids)-1 || finish != "stop" {
+							text += step(ids[k])
+						}
+					}
+					held = append(held, text)
+					if end == len(ids) {
+						sendChunk(w, ids[at:end], strings.Join(held, ""), finish)
+						return
+					}
+					sendChunk(w, ids[at:end], held[0], "")
+					held, at = held[1:], end
+				}
+				if cuts[0]%2 == 0 {
+					sendChunk(w, nil, "", "abort")
+				}
+			}
+			pool := balance.NewPool(balance.Options{})
+			pool.Update([]balance.Endpoint{{Name: "a", URL: "http://a", Ready: true}})
+			var request string
+			up := upstream.New(upstream.Options{Transport: inMemory{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				replica{rendered: request, generate: send, detokenize: func(ids []int) string { return v.Decode(ids, false) }}.ServeHTTP(w, r)
+			})}})
+			engine := splice.NewEngine(splice.Config{MaxSplices: 2, MaxRetries: 2, VerifySplice: true}, up, pool, nil, nil)
+			g := New(Config{}, engine, pool, up, obs.NewMetrics(), nil, nil)
+
+			rnd := rand.New(rand.NewPCG(7, 9))
+			known := v.Size()
+			text := func(alphabet []string, n int) (ids []int) {
+				var b []byte
+				for range n {
+					b = append(b, alphabet[rnd.IntN(len(alphabet))]...)
+				}
+				for len(b) > 0 {
+					n := min(len(b), 1+rnd.IntN(5))
+					ids = append(ids, v.Size())
+					v.Tokens = append(v.Tokens, detsim.Token{Bytes: b[:n]})
+					b = b[n:]
+				}
+				return ids
+			}
+			for i := range 900 {
+				v.Tokens = v.Tokens[:known]
+				alphabet := alphabets[i%len(alphabets)]
+				prompt, ids, finish = text(alphabet, 1+rnd.IntN(6)), text(alphabet, 6+rnd.IntN(12)), "stop"
+				switch rnd.IntN(3) {
+				case 0:
+					ids, finish = ids[:max(2, len(ids)-rnd.IntN(3))], "length"
+				case 1:
+					ids = append(ids, detsim.TokIMEnd)
+				case 2: // The last token is an ordinary one from stop_token_ids.
+				}
+				if strings.HasPrefix(name, "late") {
+					delay = 1 + rnd.IntN(3)
+				}
+				chunk = []int{1 + rnd.IntN(4), 1 + rnd.IntN(4), 1 + rnd.IntN(4)}
+				cuts = []int{1 + rnd.IntN(len(ids)), 1 + rnd.IntN(len(ids))}
+				b, _ := json.Marshal(map[string]any{"token_ids": prompt, "sampling_params": map[string]int{"max_tokens": len(ids)}})
+				request = string(b)
+
+				want := &checker.Expected{IDs: ids, Finish: finish}
+				step := start(v, prompt)
+				for k, id := range ids {
+					if k < len(ids)-1 || finish != "stop" {
+						want.Text += step(id)
+					}
+				}
+				got := ask(g)
+				engine.Wait()
+				if vs := checker.Check(got, want, "", true); len(vs) > 0 {
+					t.Fatalf("answer %d, %d-token chunks, stopped after %d: %v", i, chunk, cuts, vs)
+				}
+			}
+		})
+	}
+}
+
+// Streamed text leaves out special tokens, but /detokenize names them.
+func TestSpecialTokenNearACut(t *testing.T) {
+	for _, c := range []struct {
+		name, prompt, all string // the decoded text at the resume and at the end
+		text              string // the replica's, without the prompt
+		ok                bool
+	}{
+		{"special after", "Pb\uFFFD", "Pb🦊<x>c", "b🦊c", true},
+		{"plain text after", "Pb\uFFFD", "Pb🦊<x>c", "b🦊<x>c", true},
+		{"special before", "P<x>b\uFFFD", "P<x>b🦊c", "b🦊c", true},
+		{"cannot tell", "Pb\uFFFD\uFFFD\uFFFD\uFFFD", "Pb🦊<x>", "", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			got := ask(serve(t, Config{}, splice.Config{MaxSplices: 1, VerifySplice: true}, replica{
+				rendered: upTo(5),
+				generate: func(w http.ResponseWriter, r *http.Request) {
+					if firstAttempt(r) {
+						sendChunk(w, []int{2, 3}, "b", "")
+						return
+					}
+					text := ""
+					if c.ok {
+						text = "P" + c.text
+					}
+					sendChunk(w, []int{4, 5, 6}, text, "length")
+				},
+				detokenize: func(ids []int) string { return map[int]string{1: "P", 3: c.prompt, 6: c.all}[len(ids)] },
+			}))
+			if !c.ok {
+				if got.Error == "" || got.Text != "b" {
+					t.Fatalf("error %q, text %q", got.Error, got.Text)
+				}
+				return
+			}
+			if vs := checker.Check(got, &checker.Expected{Text: c.text, IDs: []int{2, 3, 4, 5, 6}, Finish: "length"}, "", true); len(vs) > 0 {
+				t.Fatal(vs)
+			}
+		})
+	}
+}
+
+// The gateway asks for decodes only until the replica's place is clear, and
+// gives up on a model that writes bytes which never end a character.
+func TestRepairAsksForFewDecodes(t *testing.T) {
+	for _, c := range []struct {
+		name, text, decoded string
+		most                int32
+		ok                  bool
+	}{
+		{"whole characters", "x", "Pb🦊", 5, true},
+		{"endless character", "", "Pb\uFFFD", 40, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var calls atomic.Int32
+			got := ask(serve(t, Config{}, splice.Config{MaxSplices: 1, VerifySplice: true}, replica{
+				rendered: upTo(202),
+				generate: func(w http.ResponseWriter, r *http.Request) {
+					if firstAttempt(r) {
+						sendChunk(w, []int{2, 3}, "b", "")
+						return
+					}
+					text := strings.TrimPrefix(c.decoded, "Pb\uFFFD")
+					for i := 4; i < 203; i++ {
+						sendChunk(w, []int{i}, text, "")
+						text = c.text
+					}
+					sendChunk(w, []int{203}, text, "length")
+				},
+				detokenize: func(ids []int) string {
+					calls.Add(1)
+					switch len(ids) {
+					case 1:
+						return "P"
+					case 3:
+						return "Pb\uFFFD"
+					}
+					return c.decoded
+				},
+			}))
+			if (got.Error == "") != c.ok || !strings.HasPrefix(got.Text, "b") || calls.Load() > c.most {
+				t.Fatalf("error %q, text %q, %d calls", got.Error, got.Text, calls.Load())
+			}
+		})
+	}
+}
+
+func TestSpecialTokenIsNotHeldText(t *testing.T) {
+	got := ask(serve(t, Config{}, splice.Config{MaxSplices: 1, VerifySplice: true}, replica{
+		rendered: upTo(4),
+		generate: func(w http.ResponseWriter, r *http.Request) {
+			if firstAttempt(r) {
+				sendChunk(w, []int{2, 3}, "a", "")
+				return
+			}
+			sendChunk(w, []int{4, 5}, "b", "stop")
+		},
+		detokenize: func(ids []int) string {
+			if len(ids) > 1 {
+				return "Pa<|x|>"
+			}
+			return "P"
+		},
+	}))
+	if vs := checker.Check(got, &checker.Expected{Text: "ab", IDs: []int{2, 3, 4, 5}, Finish: "stop"}, "", true); len(vs) > 0 {
+		t.Fatal(vs)
 	}
 }
 
