@@ -650,6 +650,12 @@ func reasonOf(err error) string {
 	return "reset"
 }
 
+// ended reports whether a finish reason means the answer is complete.
+// "repetition" comes from vLLM's repetition_detection.
+func ended(finish string) bool {
+	return finish == "stop" || finish == "length" || finish == "repetition"
+}
+
 // handle processes one chunk. next is true when consume should return.
 func (s *session) handle(a *attempt, ev event) (done, next bool) {
 	ch := ev.chunk
@@ -684,7 +690,7 @@ func (s *session) handle(a *attempt, ev event) (done, next bool) {
 	if c.FinishReason != nil {
 		finish = *c.FinishReason
 	}
-	final := finish == "stop" || finish == "length"
+	final := ended(finish)
 	if a.verify != nil && !a.verifyDone && (len(ids) > 0 || text != "" || final) {
 		v := <-a.verify
 		a.verifyDone = true
@@ -705,10 +711,10 @@ func (s *session) handle(a *attempt, ev event) (done, next bool) {
 	if s.over(a) {
 		return true, true
 	}
-	switch finish {
-	case "":
+	switch {
+	case finish == "":
 		return false, false
-	case "stop", "length":
+	case final:
 		var sr any
 		if len(c.StopReason) > 0 && string(c.StopReason) != "null" {
 			sr = rawToAny(c.StopReason)
@@ -791,16 +797,14 @@ func (s *session) endAttempt(a *attempt, end string) {
 		}
 	}
 	a.span.SetAttributes(attribute.String("parity.end", end), attribute.Int("parity.tokens", a.tokens))
-	switch end {
-	case "stop", "length", "stop_string":
-	default:
+	if !ended(end) && end != "stop_string" {
 		a.span.SetStatus(codes.Error, end)
 	}
 	a.span.End()
 	if mut == MutNoFence {
 		return
 	}
-	if end == "stop" || end == "length" {
+	if ended(end) {
 		a.release()
 		return
 	}
@@ -966,7 +970,7 @@ func (s *session) applyVerdict(a *attempt, v verdict) error {
 func (s *session) repairCut(a *attempt, ids []int, text, finish string) (string, error) {
 	c := a.cut
 	c.raw += text
-	final := finish == "stop" || finish == "length"
+	final := ended(finish)
 	all := slices.Concat(s.committed, s.tentative, ids)
 	if finish == "stop" {
 		all = all[:len(all)-1] // vLLM does not send the text of a stop token.

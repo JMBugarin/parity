@@ -295,7 +295,7 @@ func Check(t *Transcript, want *Expected, decoded string, skipDecode bool) []Vio
 	if !t.Done {
 		add("no_done", "stream ended without [DONE]")
 	}
-	if t.Error == "" && t.Finish != "stop" && t.Finish != "length" {
+	if t.Error == "" && t.Finish != "stop" && t.Finish != "length" && t.Finish != "repetition" {
 		add("bad_finish", "finish reason %q", t.Finish)
 	}
 	for _, m := range t.Malformed {

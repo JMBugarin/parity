@@ -31,7 +31,7 @@ Code: `internal/gateway` (HTTP), `internal/splice` (per-request state), `interna
    - `stop` removed and `output_text_buffer_length: 0`, because stop strings are enforced by the gateway;
    - `X-Request-Id: <session>-a<k>`, `X-Parity-Attempt: k`, and `traceparent`. `<session>` is the client's own `X-Request-Id` plus a random suffix, so two requests that share an ID cannot abort each other. vLLM's engine ID becomes `generate-tokens-<session>-a<k>`, which is what abort needs.
 4. **Stream.** Each chunk's tokens are committed or held (below), committed text goes through the stop matcher and on to the client as an OpenAI `chat.completion.chunk`. With `return_token_ids` the chunk carries the committed IDs too.
-5. **End.** Only a `finish_reason` of `stop` or `length`, or a stop string, ends the request normally. The gateway sends the finish chunk, a usage chunk (with `usage.parity`: re-prefilled tokens, failovers, attempts) and `[DONE]`.
+5. **End.** Only a `finish_reason` of `stop`, `length` or `repetition` (from vLLM's `repetition_detection`), or a stop string, ends the request normally. The gateway sends the finish chunk, a usage chunk (with `usage.parity`: re-prefilled tokens, failovers, attempts) and `[DONE]`.
 
 Response headers are delayed until the first committed output, so a request that fails before any token still gets a real HTTP status (502, 503 or 504) rather than a 200 followed by an error event.
 
@@ -40,7 +40,7 @@ Response headers are delayed until the first committed output, so a request that
 vLLM's text mode releases text only at token boundaries where the decoded string is complete: a token that ends inside a multi-byte character streams with `text: ""`, and the character arrives with the token that completes it (`docs/evidence/M0`). So:
 
 - A token whose chunk carries text is fully reflected in the text sent. It is **committed**: sent to the client (with its ID), counted in usage, and part of any resume prompt.
-- A token whose chunk has no text is **tentative**. It is held until a later chunk carries text, or the stream finishes with `stop` or `length`.
+- A token whose chunk has no text is **tentative**. It is held until a later chunk carries text, or the stream ends normally.
 - On a failure, which includes a `finish_reason` of `abort` or `error`, tentative tokens are dropped. The resume prompt ends on a clean character boundary, and the new replica regenerates the dropped tokens.
 
 This matters because of what vLLM v0.34.0 does with a prompt that ends mid-character: its detokenizer primes `DecodeStream` with the whole prompt in one step, and when that step ends in U+FFFD it never sets the prefix, so the first emission after it is the decode of the **entire prompt**. A naive splice (commit every token on arrival) leaks the prompt into the client stream whenever a failure lands inside 🦊 or 日本. detsim reproduces this detokenizer, and the `naive-text` mutation shows the checker catching it.
@@ -91,7 +91,7 @@ The attempt also fails if a special token stands between the text sent and the u
 
 The **stall timeout** is 10× the replica's inter-token p99 (rolling 512 gaps), clamped to `[--stall-min, --stall-max]` (100 ms – 2 s), and `--stall-max` until 32 gaps have been seen. The first token has `--first-token-timeout` (30 s) from dispatch, response headers included, since prefill of a long prompt is not a stall. The watchdog runs only while the reader is waiting on the network, not while the session is blocked writing to a slow client, so client backpressure cannot cause a false stall.
 
-**Budgets.** At most `--max-retries` (2) retries before the first committed token and `--max-splices` (2) splices after it. Zero turns either off. A structured output gets no splice, because vLLM would start its grammar again and a second document would follow the first part. A spent budget ends the stream with an SSE error event (or an HTTP error if nothing was sent). So does a failure after the last allowed token, because whether the engine meant `stop` or `length` is then unknown. Nothing is resent after `finish_reason` `stop` or `length`. A stream on a draining replica stays there if its budget is spent or no other replica is up.
+**Budgets.** At most `--max-retries` (2) retries before the first committed token and `--max-splices` (2) splices after it. Zero turns either off. A structured output gets no splice, because vLLM would start its grammar again and a second document would follow the first part. A spent budget ends the stream with an SSE error event (or an HTTP error if nothing was sent). So does a failure after the last allowed token, because whether the engine meant `stop` or `length` is then unknown. Nothing is resent after a normal end. A stream on a draining replica stays there if its budget is spent or no other replica is up.
 
 **Deadline.** `--request-timeout` (10 min) covers a request from its headers to its last byte. It is also set on the connection, so a client that stops sending or reading cannot hold a handler. Work stops up to 1 s earlier, which leaves time to send a 504, or an error event and `[DONE]` if output has started.
 

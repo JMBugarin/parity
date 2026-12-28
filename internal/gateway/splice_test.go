@@ -459,6 +459,24 @@ func TestStopStringsCountAfterMinTokens(t *testing.T) {
 	}
 }
 
+// The last token of such an answer has text, unlike a stop token.
+func TestRepetitionEndsTheAnswer(t *testing.T) {
+	got := ask(serve(t, Config{}, splice.Config{MaxSplices: 1, VerifySplice: true}, replica{
+		rendered: upTo(9),
+		generate: func(w http.ResponseWriter, r *http.Request) {
+			if firstAttempt(r) {
+				sendChunk(w, []int{2, 3}, "b", "")
+				return
+			}
+			sendChunk(w, []int{4}, "Pb🦊", "repetition")
+		},
+		detokenize: func(ids []int) string { return map[int]string{1: "P", 3: "Pb\uFFFD", 4: "Pb🦊"}[len(ids)] },
+	}))
+	if vs := checker.Check(got, &checker.Expected{Text: "b🦊", IDs: []int{2, 3, 4}, Finish: "repetition"}, "", true); len(vs) > 0 {
+		t.Fatal(vs)
+	}
+}
+
 func TestNoInventedFinish(t *testing.T) {
 	for name, gen := range map[string]func(http.ResponseWriter){
 		"error at the limit":  func(w http.ResponseWriter) { sendChunk(w, []int{2}, "a", "error") },
