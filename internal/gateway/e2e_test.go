@@ -152,8 +152,10 @@ func TestFailoverFaults(t *testing.T) {
 		"1:5xx",
 		"1:cut@50",
 		"1:eof@64",
+		"1:eof@42", // Inside a character.
 		"1:err@10",
 		"1:abort@99",
+		"*:drip/1ms;1:abort@99",
 		"1:stall@40/1s",
 		"1:die@30;2:die@60",
 		"1:holdback,eof@77",

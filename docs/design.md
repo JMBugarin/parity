@@ -99,11 +99,13 @@ The **stall timeout** is 10× the replica's inter-token p99 (rolling 512 gaps), 
 
 Every attempt has its own reader goroutine, which forwards chunks tagged with the attempt number into the session's single event channel. The session drops chunks from any attempt but the current one. Abandoning an attempt cancels its HTTP request (vLLM aborts requests whose client disconnects) and, depending on the reason:
 
-- `stall`, `drain`: `POST /inference/v1/abort_requests` to the old replica, awaited for at most `--abort-timeout` (250 ms) **before** the new attempt starts. A slow replica that was only stalling would otherwise keep generating, and its late chunks are exactly the duplicates fencing exists for.
+- `stall`, `drain`: `POST /inference/v1/abort_requests` to the old replica, awaited for at most `--abort-timeout` (250 ms) **before** the new attempt starts. A slow replica that was only stalling would otherwise keep generating.
 - `reset`, `eof`, `overrun`, `verify`: the same abort in the background. For the first two, a middlebox may have cut a connection to a live engine.
 - stop string matched, client cancelled, deadline passed: abort in the background; the request is over.
 
 A finished attempt's reader drains the rest of the body (usage and `[DONE]`) so the connection is reused.
+
+The fence is for events that arrive after their attempt has ended: chunks of a draining replica that are already in the channel, and the `[DONE]` after a `finish_reason` of `abort`. A stalled attempt sends nothing more, because the watchdog has cancelled its request.
 
 ## Stop strings
 
@@ -114,6 +116,20 @@ Engines get `stop_token_ids` only. The gateway's `StopMatcher` sees the committe
 - `prompt_tokens` is the original prompt.
 - `completion_tokens` is the number of committed tokens sent, through the chunk that completed a stop string.
 - `usage.parity.reprefill_tokens` is the sum of the prompt lengths of every attempt after the first (prompt + committed at that point): the extra prefill failover cost.
+
+## Deliberate bugs
+
+The build tag `parity_mutation` adds seven bugs, one for each rule below. They show that the tests can see a broken rule. `scripts/mutations.sh` reads this table: with the bug, the checker must give this report for this fixture, and streams of the seeded sweep must break a rule.
+
+| Bug | Rule that it breaks | Fixture | Report |
+|---|---|---|---|
+| `resume-off-by-one` | The resume prompt holds every committed token. Without the last one, the new replica sends it again. | `1:eof@64` | `duplicated: token 63` |
+| `no-fence` | Events of an ended attempt are dropped. If not, the `[DONE]` of the aborted attempt also ends the second one. A third attempt starts while the second still sends, so tokens can repeat, and the abort of the second then ends the stream. | `*:drip/1ms;1:abort@99` | `gave up after 2 failovers: engine finished with "abort"` |
+| `naive-text` | A token inside a character is not committed. If it is, the new replica sends the prompt to the client. | `1:eof@42` | `whileuser\na story about 🦊` |
+| `stop-per-attempt` | The stop matcher keeps its text across attempts. If not, a stop string across the splice does not stop the stream. | `1:eof@31` | `extra_tokens: 88 tokens past the expected 32` |
+| `max-tokens-unreduced` | `max_tokens` is reduced by the committed tokens. If not, the new replica sends more tokens than the request allows. | `1:eof@64` | `replica sent 1 tokens with 0 left` |
+| `usage-last-attempt` | Usage counts the tokens of all attempts. | `1:eof@64` | `completion_tokens 136 but 200 token ids sent` |
+| `no-missing-suffix` | Text that the old replica held back is sent after the splice. If not, a word is missing. | `1:holdback,eof@77` | `got "same語 end in number move their hou" want "same語 end head in number move thei"` |
 
 ## Balancing and health
 
