@@ -2,6 +2,7 @@
 
 import json
 import os
+import statistics
 import subprocess
 import time
 from pathlib import Path
@@ -135,15 +136,15 @@ def config(port):
             ]
         )
     ]
-    return dict(
-        type="setup",
-        evidence=evidence[-18:],
-        image=IMAGE,
-        model_revision=REV,
-        driver=subprocess.check_output(
+    return {
+        "type": "setup",
+        "evidence": evidence[-18:],
+        "image": IMAGE,
+        "model_revision": REV,
+        "driver": subprocess.check_output(
             ["nvidia-smi", "--query-gpu=name,driver_version", "--format=csv,noheader"], text=True
         ).strip(),
-    )
+    }
 
 
 def prompt(i):
@@ -151,16 +152,16 @@ def prompt(i):
         f"Explain how to design a reliable queue for {i + 1} workers. "
         "Include pseudocode and failure examples."
     )
-    return dict(
-        model="parity",
-        messages=[dict(role="user", content=question)],
-        temperature=0,
-        max_tokens=320,
-        ignore_eos=True,
-        stream=True,
-        return_token_ids=True,
-        stream_options={"include_usage": True},
-    )
+    return {
+        "model": "parity",
+        "messages": [{"role": "user", "content": question}],
+        "temperature": 0,
+        "max_tokens": 320,
+        "ignore_eos": True,
+        "stream": True,
+        "return_token_ids": True,
+        "stream_options": {"include_usage": True},
+    }
 
 
 def request(port, path, body):
@@ -216,6 +217,25 @@ def difference(expected, actual):
     return next((i for i, (x, y) in enumerate(zip(expected, actual)) if x != y), None)
 
 
+def summarize(refs, outputs, prefixes):
+    """Compare only generated tokens. Offsets are zero-based within each suffix."""
+    if not refs:
+        raise ValueError("empty cell")
+    deltas = []
+    for ref, output, k in zip(refs, outputs, prefixes, strict=True):
+        if len(ref) != 320 or k not in (0, 16, 64, 256):
+            raise ValueError("invalid reference or boundary")
+        deltas.append(difference(ref[k:], output))
+    mismatches = [d for d in deltas if d is not None]
+    return {
+        "first_delta": deltas,
+        "mismatches": len(mismatches),
+        "mismatch_rate": len(mismatches) / len(refs),
+        "median_first_delta": statistics.median(mismatches) if mismatches else None,
+        "rule_of_three_upper": None if mismatches else min(1.0, 3 / len(refs)),
+    }
+
+
 def cache():
     import requests
 
@@ -246,10 +266,14 @@ def compare(invariant, n):
         for concurrency in (1, 8):
             refs = []
             with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
-                for k in (0, 16, 64, 256):
+                cells = [0, 16, 64, 256]
+                if concurrency == 8 and not invariant:
+                    cells.append("mixed")
+                for k in cells:
+                    prefixes = [(16, 64, 256)[i % 3] if k == "mixed" else k for i in range(n)]
                     before = cache()
                     start = time.monotonic()
-                    jobs = [(i, inputs[i], refs[i][:k] if k else []) for i in range(n)]
+                    jobs = [(i, inputs[i], refs[i][: prefixes[i]] if k else []) for i in range(n)]
                     outputs = list(pool.map(generate, jobs))
                     seconds = time.monotonic() - start
                     after = cache()
@@ -264,10 +288,10 @@ def compare(invariant, n):
                         k=k,
                         n=n,
                         wall_s=seconds,
-                        tokens_per_s=n * (320 - k) / seconds,
+                        tokens_per_s=sum(map(len, outputs)) / seconds,
                         hits=after["hits"] - before["hits"],
                         queries=after["queries"] - before["queries"],
-                        first_delta=[difference(r[k:], o) for r, o in zip(refs, outputs)],
+                        **(summarize(refs, outputs, prefixes) if k else {}),
                         digest=hashlib.sha256(json.dumps(outputs).encode()).hexdigest(),
                     )
 
@@ -275,16 +299,16 @@ def compare(invariant, n):
 @app.function(
     image=image, gpu="L4", cpu=6, memory=24576, timeout=1200, retries=0, scaledown_window=2
 )
-def interrupt(invariant, boundary):
+def interrupt(invariant, boundary, index):
     import signal
 
     import requests
 
     with serve(8000, invariant) as a, serve(8001, invariant) as b:
         setup = [config(8000), config(8001)]
-        body = prompt(0)
+        body = prompt(index)
         rendered = request(8000, "/v1/chat/completions/render", body).json()
-        reference = generate((0, rendered, []))
+        reference = generate((index, rendered, []))
         os.chmod("/parity-gateway", 0o755)
         gw = subprocess.Popen(
             [
@@ -351,20 +375,21 @@ def interrupt(invariant, boundary):
                 or gap is None
             ):
                 raise RuntimeError("invalid interruption", usage)
-            return dict(
-                setup=setup,
-                invariant=invariant,
-                k=boundary,
-                usage=usage,
-                client_gap_ms=gap,
-                killed=killed,
-                prefix_matches=ids[:boundary] == reference[:boundary],
-                first_delta=(
+            return {
+                "setup": setup,
+                "prompt_index": index,
+                "invariant": invariant,
+                "k": boundary,
+                "usage": usage,
+                "client_gap_ms": gap,
+                "killed": killed,
+                "prefix_matches": ids[:boundary] == reference[:boundary],
+                "first_delta": (
                     difference(reference[boundary:], ids[boundary:])
                     if ids[:boundary] == reference[:boundary]
                     else None
                 ),
-            )
+            }
         finally:
             gw.terminate()
             gw.wait(timeout=20)
@@ -372,14 +397,21 @@ def interrupt(invariant, boundary):
 
 @app.local_entrypoint()
 def main(
-    mode: str = "probe", invariant: bool = False, n: int = 8, output: str = "", boundary: int = 64
+    mode: str = "probe",
+    invariant: bool = False,
+    n: int = 8,
+    output: str = "",
+    boundary: int = 64,
+    index: int = 0,
 ):
     if mode == "probe":
         print(json.dumps(probe.remote()))
         return
-    if mode == "interrupt" and boundary in (16, 64, 256):
+    if mode == "interrupt":
+        if boundary not in (16, 64, 256) or not 0 <= index < 200:
+            raise ValueError("choose boundary 16, 64 or 256 and index 0 through 199")
         with Path(output).open("x") as f:
-            print(json.dumps(interrupt.remote(invariant, boundary)), file=f)
+            print(json.dumps(interrupt.remote(invariant, boundary, index)), file=f)
         return
     if mode != "compare" or n not in (8, 200):
         raise ValueError("choose compare with n=8 or 200")
