@@ -89,15 +89,26 @@ class EvidenceTests(unittest.TestCase):
         self.assertIn(f"lost none of {kill['attempted']:,} streams, and {kill['resumed']} of them continued", README)
         self.assertIn(f"broke {plain['failed']} of {plain['attempted']:,}", README)
         short, control = (cells["restart", "detsim", mode, 2] for mode in ("splice", "passthrough"))
-        late = sum(request[3] > 10**8 for row in rows("E4/kind.jsonl")[1:] for request in row["requests"]
-                   if (row["mode"], row["engine_pre_stop_s"]) == ("splice", 2))
+        data = rows("E4/kind.jsonl")[1:]
+        self.assertEqual(len(data), 27)
+        runs = [r for r in data if (r["mode"], r["engine_pre_stop_s"]) == ("splice", 2)]
+        late = sum(request[3] > 10**8 for r in runs for request in r["requests"])
         self.assertIn(f"{short['failed'] or 'none'} of {short['attempted']:,} streams failed, and {late} had a pause", doc)
-        data = rows("E4/kind.jsonl")
-        if data[0]["commit"] != "15410d2f1086f28849bf33a45946b37f60ac0780":
-            shown = sum(rolling.explained(r) for r in data[1:]
-                        if (r["mode"], r["engine_pre_stop_s"]) == ("splice", 2))
-            self.assertIn(f"Discovery explains {shown} of {late} long pauses", doc)
-            self.assertIn(f"For {late - shown} the cause is unconfirmed", doc)
+        self.assertEqual(short["errors"], {"HTTP 503": short["failed"]})
+        self.assertIn(f"All {short['failed']} failures were HTTP 503", doc)
+        shown = sum(rolling.explained(r) for r in runs)
+        self.assertIn(f"Discovery explains {shown} of {late} long pauses", doc)
+        draining = 0
+        for r in runs:
+            rejected = {rid for rid, _, at, ip, stage, reason in r["attempts"]
+                        if stage == "generate" and reason == "5xx" and at < r["stopped"][ip]}
+            for i, request in enumerate(r["requests"]):
+                if request[5]:
+                    self.assertIn(f"{r['origin_ns']}-{i}", rejected)
+                if request[3] > 10**8 and f"{r['origin_ns']}-{i}" in rejected:
+                    draining += 1
+        self.assertIn(f"Another {draining} requests reached an engine", doc)
+        self.assertIn(f"For {late - shown - draining} the cause is unconfirmed", doc)
         self.assertGreater(control["failed"], 0)
         self.assertIn(f"{control['failed']} of {control['attempted']:,} streams failed: {rolling.failures(control)}", doc)
         self.assertEqual("had the same error" in doc, control["errors"]["HTTP 502"] > 0)

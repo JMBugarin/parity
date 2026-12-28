@@ -1,7 +1,7 @@
-{"type": "header", "time": "2026-12-28T13:47:01+00:00", "commit": "15410d2f1086f28849bf33a45946b37f60ac0780", "go": "go1.27.4", "python": "3.15.3", "system": "macOS-26.6", "experiment": "E1"}
+{"type": "header", "time": "2026-12-28T17:54:01+00:00", "commit": "0609ef745f07e9abc71df3e697a3e0d55bfbf2bc", "go": "go1.27.4", "python": "3.15.3", "system": "macOS-26.6", "experiment": "E1"}
 no bug: 0 of 1000 streams
 resume-off-by-one: 896 of 1000 streams, "1:eof@64" reports duplicated: token 63
-no-fence: 64 of 1000 streams, "*:drip/1ms;1:abort@99" reports gave up after 2 failovers: engine finished with "abort"
+no-fence: 38 of 1000 streams, "*:drip/1ms;1:abort@99" reports gave up after 2 failovers: engine finished with "abort"
 naive-text: 152 of 1000 streams, "1:eof@42" reports whileuser\na story about 🦊
 stop-per-attempt: 82 of 1000 streams, "1:eof@31" reports extra_tokens: 88 tokens past the expected 32
 max-tokens-unreduced: 814 of 1000 streams, "1:eof@64" reports replica sent 1 tokens with 0 left

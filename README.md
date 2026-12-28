@@ -23,8 +23,8 @@ the connection after every event of an answer.
 
 On a [local Kubernetes cluster](docs/e4.md) with 16 new streams per second and a 10 s
 `preStop`, rolling restarts and evictions lost no stream. A SIGKILL of each engine lost
-none of 1,250 streams, and 74 of them continued on the other engine. A gateway that only
-forwards broke 77 of 1,252 streams under the same kills.
+none of 1,263 streams, and 81 of them continued on the other engine. A gateway that only
+forwards broke 75 of 1,264 streams under the same kills.
 
 In [480 simulated failovers](docs/e2.md), the median client gap at 8,192 tokens fell from
 418–420 ms to 8–9 ms when the replacement had cached the original prompt. The timing

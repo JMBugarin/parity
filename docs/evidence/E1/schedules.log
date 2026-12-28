@@ -1,4 +1,4 @@
-{"type": "header", "time": "2026-12-28T13:47:01+00:00", "commit": "15410d2f1086f28849bf33a45946b37f60ac0780", "go": "go1.27.4", "python": "3.15.3", "system": "macOS-26.6", "experiment": "E1"}
+{"type": "header", "time": "2026-12-28T17:54:01+00:00", "commit": "0609ef745f07e9abc71df3e697a3e0d55bfbf2bc", "go": "go1.27.4", "python": "3.15.3", "system": "macOS-26.6", "experiment": "E1"}
 === RUN   TestSchedules
 === RUN   TestSchedules/streams
 === RUN   TestSchedules/streams/0
@@ -19,12 +19,12 @@
 === PAUSE TestSchedules/streams/7
 === CONT  TestSchedules/streams/0
 === CONT  TestSchedules/streams/4
-=== CONT  TestSchedules/streams/5
 === CONT  TestSchedules/streams/2
 === CONT  TestSchedules/streams/1
-=== CONT  TestSchedules/streams/3
-=== CONT  TestSchedules/streams/6
 === CONT  TestSchedules/streams/7
+=== CONT  TestSchedules/streams/6
+=== CONT  TestSchedules/streams/5
+=== CONT  TestSchedules/streams/3
 === NAME  TestSchedules
     schedules_test.go:232: 5xx        1000 streams
     schedules_test.go:232: abort      1000 streams
@@ -40,15 +40,15 @@
     schedules_test.go:234: 10000 streams, 8729 with two attempts, 1271 with three, 832 with a stop string across the first fault, 271 with a refused check
     schedules_test.go:236: 0 of 10000 streams break a rule: map[]
     schedules_test.go:237: the gateway counted map[text_conflict:0 usage_mismatch:0]
---- PASS: TestSchedules (28.73s)
+--- PASS: TestSchedules (29.45s)
     --- PASS: TestSchedules/streams (0.00s)
-        --- PASS: TestSchedules/streams/6 (2.15s)
-        --- PASS: TestSchedules/streams/4 (2.15s)
-        --- PASS: TestSchedules/streams/0 (2.16s)
-        --- PASS: TestSchedules/streams/2 (2.17s)
-        --- PASS: TestSchedules/streams/5 (19.48s)
-        --- PASS: TestSchedules/streams/1 (19.60s)
-        --- PASS: TestSchedules/streams/3 (28.03s)
-        --- PASS: TestSchedules/streams/7 (28.63s)
+        --- PASS: TestSchedules/streams/2 (1.14s)
+        --- PASS: TestSchedules/streams/0 (1.14s)
+        --- PASS: TestSchedules/streams/4 (1.14s)
+        --- PASS: TestSchedules/streams/6 (0.79s)
+        --- PASS: TestSchedules/streams/1 (17.36s)
+        --- PASS: TestSchedules/streams/5 (17.44s)
+        --- PASS: TestSchedules/streams/7 (27.79s)
+        --- PASS: TestSchedules/streams/3 (27.43s)
 PASS
-ok  	github.com/JMBugarin/parity/internal/gateway	29.053s
+ok  	github.com/JMBugarin/parity/internal/gateway	29.756s

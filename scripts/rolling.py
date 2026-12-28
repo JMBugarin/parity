@@ -322,14 +322,7 @@ def failures(result):
 
 def cells(path):
     """Check each run and add up the cells of RUNS that the file has."""
-    first, *rows = map(json.loads, Path(path).read_text().splitlines())
-    # Pre-instrumentation archive only. New acquisitions require named restarts and the client count.
-    if first.get("commit") == "15410d2f1086f28849bf33a45946b37f60ac0780":
-        for row in rows:
-            row["expected"] = len(row["requests"])
-            for kill, ready in zip(row["events"][::2], row["events"][1::2]):
-                if "started" in ready:
-                    ready["started"] = dict(zip(kill["pods"], ready["started"], strict=True))
+    _, *rows = map(json.loads, Path(path).read_text().splitlines())
     out = {}
     for *cell, repeats in RUNS:
         runs = [r for r in rows if [r["action"], r["deployment"], r["mode"], r["engine_pre_stop_s"]] == cell]
