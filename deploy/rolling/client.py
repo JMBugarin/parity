@@ -31,7 +31,7 @@ class ErrorEvent(Exception):
 
 def read(row, mode):
     """Compare one answer with the model, and time its tokens."""
-    request = urllib.request.Request(URL, BODY, {"Content-Type": "application/json"})
+    request = urllib.request.Request(URL, BODY, {"Content-Type": "application/json", "X-Request-Id": row["id"]})
     ids, text, usage, finish = [], "", {}, None
     with urllib.request.urlopen(request) as response:
         for line in response:
@@ -51,7 +51,9 @@ def read(row, mode):
                 if choice.get("token_ids"):
                     ids += choice["token_ids"]
                     at = now()
-                    row["pause"], row["last"] = max(row["pause"], at - row["last"]), at
+                    if at - row["last"] > row["pause"]:
+                        row["pause"], row["pause_end"] = at - row["last"], at
+                    row["last"] = at
         else:
             raise ValueError("no terminator")
     prompt, completion, total = (usage[k + "_tokens"] for k in ("prompt", "completion", "total"))
@@ -88,6 +90,7 @@ def main(mode, rate):
 
     threading.Thread(target=wait, daemon=True).start()
     rows, origin, end = [], now(), None
+    origin_ns = time.time_ns() - (now() - origin)
     while end is None or len(rows) * SECOND // rate < end:
         planned = len(rows) * SECOND // rate
         time.sleep(max(0, origin + planned - now()) / SECOND)
@@ -97,18 +100,23 @@ def main(mode, rate):
             end = planned + MARGIN
         if end is None and planned > 210 * SECOND:
             raise TimeoutError("no signal from the operator")
-        row = dict(planned=planned, deadline=origin + planned + LIMIT, pause=0, failovers=0,
+        row = dict(id=f"{origin_ns}-{len(rows)}", planned=planned, deadline=origin + planned + LIMIT, pause=0, failovers=0,
                    error="did not finish")
         row["thread"] = threading.Thread(target=stream, args=(row, mode), daemon=True)
         row["thread"].start()
         rows.append(row)
-    out = []
+    out, pause_ends = [], {}
     for row in rows:
         row["thread"].join(max(0, row["deadline"] - now()) / SECOND)
         ended = row.get("end", row["deadline"])
+        if ended - row["last"] >= row["pause"]:
+            row["pause"], row["pause_end"] = ended - row["last"], ended
+        if row["pause"] > 100_000_000:
+            pause_ends[str(len(out))] = row["pause_end"] - origin
         out.append([row["planned"], row["start"] - origin, ended - origin,
-                    max(row["pause"], ended - row["last"]), row["failovers"], row["error"]])
-    print(json.dumps(dict(expected=end * rate // SECOND, requests=out)), flush=True)
+                    row["pause"], row["failovers"], row["error"]])
+    print(json.dumps(dict(expected=end * rate // SECOND, requests=out, origin_ns=origin_ns,
+                          pause_ends=pause_ends)), flush=True)
 
 
 if __name__ == "__main__":

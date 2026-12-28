@@ -158,7 +158,7 @@ class RollingTests(LocalTests):
     def stream(self, mode, *events, done=True):
         """Give the client this answer. Return its error and the number of failovers."""
         body = "".join(f"data: {json.dumps(e)}\n\n" for e in events) + "data: [DONE]\n\n" * done
-        row = dict(deadline=float("inf"), pause=0, failovers=0)
+        row = dict(id="fixture", deadline=float("inf"), pause=0, failovers=0)
         with patch.object(client.urllib.request, "urlopen", return_value=io.BytesIO(body.encode())):
             client.stream(row, mode)
         return row["error"], row["failovers"]
@@ -295,6 +295,19 @@ class RollingTests(LocalTests):
                          "that the restart removed is in 1 of the errors. The EKS session below had the same error.")
         self.assertEqual(text('HTTP 502: Post "http://10.0.0.70:8000/"'),
                          "1 with `HTTP 502`. The EKS session below had the same error.")
+
+    def test_pause_cause(self):
+        row = dict(origin_ns=1000, requests=[[0, 0, 400000000, 200000000, 0, None]],
+                   pause_ends={"0": 300000000}, stopped={"a": 150000000, "b": 160000000},
+                   listening={"c": 180000000}, changes={"g": [[1, ["a", "b"]], [250000000, ["c"]]]},
+                   attempts=[["1000-0", "g", 200000000, "a", "render", "connect"]])
+        self.assertEqual(rolling.explained(row), 1)
+        for change in (dict(attempts=[]), dict(stopped={"a": 210000000, "b": 160000000}),
+                       dict(stopped={"a": 150000000}), dict(listening={"c": 260000000}),
+                       dict(pause_ends={"0": 220000000}),
+                       dict(attempts=row["attempts"] + [["1000-0", "g", 205000000, "c", "render", "connect"]])):
+            with self.subTest(change):
+                self.assertEqual(rolling.explained(dict(row, **change)), 0)
 
     def test_missing_evidence(self):
         kill = dict(at=5, event="SIGKILL", pods=["a", "b"], before=100.0, after=100.01)

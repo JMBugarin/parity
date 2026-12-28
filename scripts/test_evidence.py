@@ -92,6 +92,12 @@ class EvidenceTests(unittest.TestCase):
         late = sum(request[3] > 10**8 for row in rows("E4/kind.jsonl")[1:] for request in row["requests"]
                    if (row["mode"], row["engine_pre_stop_s"]) == ("splice", 2))
         self.assertIn(f"{short['failed'] or 'none'} of {short['attempted']:,} streams failed, and {late} had a pause", doc)
+        data = rows("E4/kind.jsonl")
+        if data[0]["commit"] != "15410d2f1086f28849bf33a45946b37f60ac0780":
+            shown = sum(rolling.explained(r) for r in data[1:]
+                        if (r["mode"], r["engine_pre_stop_s"]) == ("splice", 2))
+            self.assertIn(f"Discovery explains {shown} of {late} long pauses", doc)
+            self.assertIn(f"For {late - shown} the cause is unconfirmed", doc)
         self.assertGreater(control["failed"], 0)
         self.assertIn(f"{control['failed']} of {control['attempted']:,} streams failed: {rolling.failures(control)}", doc)
         self.assertEqual("had the same error" in doc, control["errors"]["HTTP 502"] > 0)

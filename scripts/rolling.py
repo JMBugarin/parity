@@ -1,4 +1,6 @@
 """Interrupt the labeled demo deployments under load, in a named context. See docs/e4.md."""
+import contextlib
+import tempfile
 import json
 import subprocess
 import sys
@@ -126,6 +128,93 @@ def under_load(action, app, mode):
     return dict(events=events, **json.loads(output))
 
 
+def timestamp(value):
+    return round(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp() * 1e9)
+
+
+def collect(action, app, mode):
+    """Follow disappearing pods before starting load. Read surviving pods afterwards."""
+    old = pods(app)
+    with contextlib.ExitStack() as stack:
+        followers = {}
+        if action in (restart, evict):
+            for name in old:
+                log = stack.enter_context(tempfile.TemporaryFile(mode="w+"))
+                proc = subprocess.Popen(["kubectl", "--context", CONTEXT, "-n", "default",
+                                         "logs", "-f", name], stdout=log)
+                stack.callback(proc.kill)
+                followers[name] = proc, log
+        row = under_load(action, app, mode)
+        logs = {}
+        for name, (proc, log) in followers.items():
+            if proc.wait(timeout=15):
+                raise RuntimeError(f"lost logs of {name}")
+            log.seek(0)
+            logs[name] = log.read()
+    engines = pods("detsim")
+    gateways = pods("parity-gateway")
+    for name in [*engines, *gateways]:
+        logs[name] = kubectl("logs", name).stdout
+    row.update(changes={}, attempts=[], stopped={}, listening={})
+    origin = row["origin_ns"]
+    for name, log in logs.items():
+        if name.startswith("detsim-"):
+            ip = (engines.get(name) or old[name])["status"]["podIP"]
+            for event in map(json.loads, log.splitlines()):
+                if event["msg"] == "stopped":
+                    row["stopped"][ip] = timestamp(event["time"])
+                if event["msg"] == "detsim listening":
+                    row["listening"][ip] = timestamp(event["time"])
+            continue
+        changes = []
+        for event in map(json.loads, log.splitlines()):
+            if event["msg"] == "replicas changed":
+                at = timestamp(event["time"])
+                if at <= origin:
+                    changes.clear()
+                changes.append([at, event["addresses"]])
+            if event["msg"] == "attempt failed" and event["request"].startswith(f"{origin}-"):
+                row["attempts"].append([event["request"], name, event["started_ns"],
+                                        event["replica"], event["stage"], event["reason"]])
+        row["changes"][name] = changes
+    if app == "detsim" and followers:
+        previous = {pod["status"]["podIP"] for pod in old.values()}
+        if previous != row["stopped"].keys():
+            raise ValueError("missing engine shutdown log")
+    if len(gateways) != 2 or not all(row["changes"].values()) or len(row["listening"]) < 2:
+        raise ValueError("missing discovery or engine log")
+    return row
+
+
+def explained(row):
+    """Count long pauses bracketed by a stale pool and discovery of a live replacement."""
+    stopped, listening = row["stopped"], row["listening"]
+
+    def running(ip, at):
+        return ip in listening and listening[ip] <= at and (ip not in stopped or stopped[ip] > at)
+
+    def matches(index, end):
+        request = f"{row['origin_ns']}-{index}"
+        failures = [a for a in row["attempts"] if a[0] == request]
+        if not failures or len({a[1] for a in failures}) != 1:
+            return False
+        changes = row["changes"][failures[0][1]]
+        start = end - row["requests"][int(index)][3]
+        for _, _, at, ip, _, _ in failures:
+            if not start <= at < end:
+                return False
+            pool = next((ips for when, ips in reversed(changes) if when <= at), [])
+            if (ip not in stopped or stopped[ip] >= at or ip not in pool
+                    or any(p not in stopped or stopped[p] >= at for p in pool)):
+                return False
+        last = max(a[2] for a in failures)
+        return any(last < when < end and any(running(p, when) for p in ips)
+                   for when, ips in changes)
+
+    return sum(matches(i, row["origin_ns"] + row["pause_ends"][str(i)])
+               for i, request in enumerate(row["requests"]) if request[3] > 100_000_000)
+
+
 def check(row):
     """Refuse a run with a hole in the load, or with another interruption than its name says.
     See client.py for the fields of a request."""
@@ -195,8 +284,8 @@ def main():
             if "kill" in action:
                 list(restart(app))  # A pod that crashes twice restarts late.
             row = dict(action=action, deployment=app, mode=mode, engine_pre_stop_s=pre_stop,
-                       repeat=repeat, **under_load(globals()[action], app, mode))
-            print(json.dumps(row), flush=True)
+                       repeat=repeat, **collect(globals()[action], app, mode))
+            print(json.dumps(row, separators=(",", ":")), flush=True)
             check(row)
             result = total([row])
             print(action, app, mode, pre_stop, repeat, result, file=sys.stderr)
