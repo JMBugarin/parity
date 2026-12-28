@@ -255,6 +255,16 @@ func TestLiveVLLM(t *testing.T) {
 		{"stop token", count, obj{"stop_token_ids": []int{24}}},
 		{"stop token kept", count, obj{"stop_token_ids": []int{24}, "include_stop_str_in_output": true}},
 	}
+	const specialPrompt = "Copy this line exactly: a🪐<|im_start|>b🧬c<|im_start|>🫠d🫠<|im_start|>🫠e"
+	for i, interval := range []int{1, 2, 3, 3} {
+		extra := obj{"logit_bias": obj{"151644": 9}, "stream_interval": interval}
+		name := fmt.Sprintf("embedded specials interval %d", interval)
+		if i == 3 {
+			extra["skip_special_tokens"] = false
+			name += " kept"
+		}
+		cases = append(cases, liveCase{name, specialPrompt, extra})
+	}
 	for n := 1; n < 22; n++ {
 		cases = append(cases, liveCase{fmt.Sprintf("max_tokens %d", n), chars, obj{"max_tokens": n, "stream_interval": 3}})
 	}
@@ -305,7 +315,11 @@ func TestLiveVLLM(t *testing.T) {
 		"type": "object", "required": []string{"name", "age"}, "properties": obj{"name": obj{"type": "string"}, "age": obj{"type": "integer"}}}}}}}
 	for _, c := range append(cases, doc) {
 		want := send(c, "")
-		record(streamRecord{Case: c.name, Plan: "reference", Result: "ok", Answer: want}, checkLive(want, nil, false))
+		err := checkLive(want, nil, false)
+		if c.prompt == specialPrompt && !slices.Contains(want.IDs, 151644) {
+			err = errors.Join(err, errors.New("reference never produced special token 151644"))
+		}
+		record(streamRecord{Case: c.name, Plan: "reference", Result: "ok", Answer: want}, err)
 		run := func(plan ...int) int {
 			fault := "none"
 			if len(plan) > 0 {

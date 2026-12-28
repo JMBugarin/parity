@@ -363,3 +363,26 @@ func TestChoiceFinishes(t *testing.T) {
 		}
 	}
 }
+
+func TestPassthroughChoiceBounds(t *testing.T) {
+	for _, invalid := range []string{`{}`, `{"choices":[]}`, `{"choices":[{"index":-1,"delta":{}}]}`, `{"choices":[{"index":2,"delta":{}}]}`} {
+		g := serve(t, Config{Mode: "passthrough"}, splice.Config{}, replica{generate: func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprintf(w, "data: %s\n\ndata: %s\n\ndata: [DONE]\n\n", invalid, `{"choices":[{"index":0,"finish_reason":"stop"},{"index":1,"finish_reason":"stop"}]}`)
+		}})
+		w := httptest.NewRecorder()
+		g.ServeHTTP(w, httptest.NewRequest("POST", chatPath, strings.NewReader(`{"stream":true,"n":2}`)))
+		if !strings.Contains(w.Body.String(), `"error"`) || !strings.HasSuffix(w.Body.String(), "data: [DONE]\n\n") {
+			t.Errorf("accepted %s: %s", invalid, w.Body)
+		}
+		wantCount(t, g, "error", 502)
+	}
+	for _, n := range []int{0, -1} {
+		g := serve(t, Config{Mode: "passthrough"}, splice.Config{}, replica{generate: func(w http.ResponseWriter, r *http.Request) { t.Error("invalid n reached upstream") }})
+		w := httptest.NewRecorder()
+		g.ServeHTTP(w, httptest.NewRequest("POST", chatPath, strings.NewReader(fmt.Sprintf(`{"stream":true,"n":%d}`, n))))
+		if w.Code != 400 {
+			t.Errorf("n=%d: %d", n, w.Code)
+		}
+	}
+}

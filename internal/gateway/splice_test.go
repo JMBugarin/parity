@@ -292,7 +292,7 @@ func TestResumeInsideCharacters(t *testing.T) {
 							w.WriteHeader(500)
 							return
 						case "timeout":
-							w.WriteHeader(504)
+							http.TimeoutHandler(http.HandlerFunc(func(_ http.ResponseWriter, req *http.Request) { <-req.Context().Done() }), time.Millisecond, "").ServeHTTP(w, r)
 							return
 						case "{}", "null", `{"chunk":{"choices":[{"index":0,"text":""}]}}`:
 							io.WriteString(w, kind)
@@ -890,5 +890,40 @@ func TestRestartPickWait(t *testing.T) {
 		if x.Error == "" || x.Finish != "" || elapsed < 180*time.Millisecond || elapsed > time.Second || before && x.Text != "" || !before && x.Text != "ab" {
 			t.Errorf("before=%v elapsed=%s result=%+v", before, elapsed, x)
 		}
+	}
+}
+
+func TestSpecialAndLiteralWithSameName(t *testing.T) {
+	sim := detsim.New(detsim.Config{})
+	v := sim.Vocab
+	special := v.Size()
+	v.Tokens = append(v.Tokens, detsim.Token{Special: true, Bytes: []byte("[INST]")})
+	ids := v.Encode("🦊a")
+	ids = append(ids, special)
+	for _, piece := range []string{"[", "I", "NST]"} {
+		ids = append(ids, v.Size())
+		v.Tokens = append(v.Tokens, detsim.Token{Bytes: []byte(piece)})
+	}
+	e := replica{rendered: upTo(len(ids) + 1), generate: func(w http.ResponseWriter, r *http.Request) {
+		if firstAttempt(r) {
+			sendChunk(w, ids, "🦊a", "")
+			return
+		}
+		sendChunk(w, []int{detsim.TokIMEnd}, "", "stop")
+	}}
+	pool := balance.NewPool(balance.Options{})
+	pool.Update([]balance.Endpoint{{Name: "a", URL: "http://a", Ready: true}})
+	up := upstream.New(upstream.Options{Transport: inMemory{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/completions/derender" {
+			sim.ServeHTTP(w, r)
+			return
+		}
+		e.ServeHTTP(w, r)
+	})}})
+	engine := splice.NewEngine(splice.Config{MaxSplices: 1, VerifySplice: true}, up, pool, nil, nil)
+	defer engine.Wait()
+	got := ask(New(Config{}, engine, pool, up, obs.NewMetrics(), nil, nil))
+	if vs := checker.Check(got, &checker.Expected{Text: "🦊a[INST]", IDs: append(ids, detsim.TokIMEnd), Finish: "stop"}, "", true); len(vs) > 0 {
+		t.Fatal(vs)
 	}
 }
