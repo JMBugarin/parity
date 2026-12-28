@@ -1,7 +1,5 @@
-//go:build !darwin
+//go:build !darwin && !linux
 
 package detsim
 
-import "net"
-
-func settle(*net.TCPConn) {}
+func unsent(uintptr) int { return 0 }

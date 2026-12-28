@@ -961,3 +961,21 @@ func reset(w http.ResponseWriter) {
 	}
 	_ = conn.Close()
 }
+
+// settle waits until the peer has every byte. Without it, Linux throws away what
+// is still in the send queue, so the stream ends some tokens early. macOS loses
+// the reset itself, and the peer waits for more.
+func settle(c *net.TCPConn) {
+	rc, err := c.SyscallConn()
+	if err != nil {
+		return
+	}
+	for range 1000 {
+		left := 0
+		_ = rc.Control(func(fd uintptr) { left = unsent(fd) })
+		if left == 0 {
+			return
+		}
+		time.Sleep(50 * time.Microsecond)
+	}
+}
