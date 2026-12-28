@@ -874,6 +874,7 @@ func reset(w http.ResponseWriter) {
 		panic(http.ErrAbortHandler)
 	}
 	if tc, ok := conn.(*net.TCPConn); ok {
+		settle(tc)
 		_ = tc.SetLinger(0)
 	}
 	_ = conn.Close()
