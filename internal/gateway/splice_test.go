@@ -150,6 +150,9 @@ func TestRecordedPartialCharacter(t *testing.T) {
 							TokenIDs []int `json:"token_ids"`
 						}
 						_ = json.NewDecoder(r.Body).Decode(&in)
+						if !grouped && len(in.TokenIDs)-len(prompt.TokenIDs) != 11 {
+							t.Errorf("resume at %d, want 11", len(in.TokenIDs)-len(prompt.TokenIDs))
+						}
 						_, _ = io.WriteString(w, read(fmt.Sprintf("resume-k%d.sse", len(in.TokenIDs)-len(prompt.TokenIDs))))
 					}}
 					if decodes {
@@ -449,6 +452,14 @@ func TestStopStringsCountAfterMinTokens(t *testing.T) {
 				sendChunk(w, []int{2}, "a", "")
 				return
 			}
+			var in struct {
+				Sampling struct {
+					Min int `json:"min_tokens"`
+				} `json:"sampling_params"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.Sampling.Min != 2 {
+				t.Errorf("resumed min_tokens %d, %v", in.Sampling.Min, err)
+			}
 			for i, text := range []string{"b", "c", "d", "x"} {
 				sendChunk(w, []int{3 + i}, text, "")
 			}
@@ -582,6 +593,7 @@ func TestStructuredOutputIsNotSpliced(t *testing.T) {
 }
 
 func TestFirstTokenTimeoutCoversHeaders(t *testing.T) {
+	start := time.Now()
 	sc := splice.Config{MaxRetries: 1, FirstTokenTimeout: 40 * time.Millisecond}
 	got := ask(serve(t, Config{}, sc, replica{rendered: upTo(1), generate: func(w http.ResponseWriter, r *http.Request) {
 		if firstAttempt(r) {
@@ -593,6 +605,9 @@ func TestFirstTokenTimeoutCoversHeaders(t *testing.T) {
 		}
 		sendChunk(w, []int{2}, "a", "length")
 	}}))
+	if time.Since(start) > 180*time.Millisecond {
+		t.Fatal("first token timeout exceeded")
+	}
 	if got.Finish != "length" || len(got.Usage.Parity.Attempts) != 2 || got.Usage.Parity.Attempts[0].End != "stall" {
 		t.Fatalf("finish %q error %q usage %+v", got.Finish, got.Error, got.Usage)
 	}

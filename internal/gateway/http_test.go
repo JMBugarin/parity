@@ -65,7 +65,11 @@ func TestRequestDeadline(t *testing.T) {
 						<-r.Context().Done()
 					},
 				})
+				start := time.Now()
 				got := ask(g)
+				if time.Since(start) > 250*time.Millisecond {
+					t.Fatal("request exceeded budget")
+				}
 				wantCount(t, g, "error", http.StatusGatewayTimeout)
 				if !afterOutput {
 					if got.Status != http.StatusGatewayTimeout {
@@ -81,12 +85,36 @@ func TestRequestDeadline(t *testing.T) {
 	}
 }
 
+type readDeadlineWriter struct {
+	http.ResponseWriter
+	deadline time.Time
+}
+
+func (w *readDeadlineWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+func (w *readDeadlineWriter) SetReadDeadline(d time.Time) error {
+	w.deadline = d
+	return http.NewResponseController(w.ResponseWriter).SetReadDeadline(d)
+}
+
 func TestDeadlineEndsWithItsRequest(t *testing.T) {
 	const budget = 100 * time.Millisecond
 	g := serve(t, Config{RequestTimeout: budget}, splice.Config{}, replica{rendered: upTo(1), generate: func(w http.ResponseWriter, _ *http.Request) {
 		sendChunk(w, []int{2}, "a", "length")
 	}})
-	srv := httptest.NewServer(g)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tracked := &readDeadlineWriter{ResponseWriter: w}
+		g.ServeHTTP(tracked, r)
+		if !tracked.deadline.IsZero() {
+			t.Error("upload deadline still set")
+		}
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(time.Second))
+		// Keep the handler active while the server watches for a disconnect.
+		select {
+		case <-r.Context().Done():
+			t.Error("completed upload timed out during response")
+		case <-time.After(budget * 3 / 2):
+		}
+	}))
 	defer srv.Close()
 	var conns atomic.Int32
 	client := &http.Client{Transport: &http.Transport{Dial: func(network, addr string) (net.Conn, error) {
@@ -104,7 +132,7 @@ func TestDeadlineEndsWithItsRequest(t *testing.T) {
 		if got.Finish != "length" || !got.Done {
 			t.Fatalf("status %d finish %q malformed %v", got.Status, got.Finish, got.Malformed)
 		}
-		time.Sleep(budget * 3 / 2)
+
 	}
 	if n := conns.Load(); n != 1 {
 		t.Fatalf("the second request used a new connection (%d)", n)
@@ -216,8 +244,12 @@ func TestModels(t *testing.T) {
 	}
 	empty := serve(t, cfg, splice.Config{PickWait: 20 * time.Millisecond}, replica{})
 	empty.pool.Update(nil)
+	start := time.Now()
 	if code := get(empty); code != http.StatusServiceUnavailable {
 		t.Errorf("no replica: %d", code)
+	}
+	if time.Since(start) > 70*time.Millisecond {
+		t.Fatal("pick exceeded budget")
 	}
 }
 
@@ -252,5 +284,19 @@ func TestPassthroughEndings(t *testing.T) {
 				wantCount(t, g, "error", http.StatusBadGateway)
 			}
 		})
+	}
+}
+func TestExtraBody(t *testing.T) {
+	g := serve(t, Config{RequestTimeout: 100 * time.Millisecond}, splice.Config{}, replica{generate: func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, strings.Repeat("x", 32768)) }})
+	done := make(chan struct{})
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { defer close(done); g.ServeHTTP(w, r) }))
+	defer s.Close()
+	c, _ := net.Dial("tcp", s.Listener.Addr().String())
+	defer c.Close()
+	fmt.Fprint(c, "GET /v1/models HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n{")
+	select {
+	case <-done:
+	case <-time.After(450 * time.Millisecond):
+		t.Error("still active")
 	}
 }

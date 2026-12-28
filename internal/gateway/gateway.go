@@ -100,6 +100,11 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = http.NewResponseController(w).SetWriteDeadline(end)
 	ctx, cancel := context.WithDeadline(r.Context(), end.Add(-min(g.cfg.RequestTimeout/10, time.Second)))
 	defer cancel()
+	// HTTP/1 may drain an unread body before writing even a rejection.
+	if r.Body != http.NoBody {
+		deadline, _ := ctx.Deadline()
+		_ = http.NewResponseController(w).SetReadDeadline(deadline)
+	}
 	g.mux.ServeHTTP(w, r.WithContext(ctx))
 }
 
@@ -337,8 +342,6 @@ func (g *Gateway) handleChat(w http.ResponseWriter, r *http.Request) {
 // why it could not.
 func (g *Gateway) readBody(w http.ResponseWriter, r *http.Request) ([]byte, int, error) {
 	rc := http.NewResponseController(w)
-	end, _ := r.Context().Deadline()
-	_ = rc.SetReadDeadline(end)
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, g.cfg.MaxBodyBytes))
 	var tooBig *http.MaxBytesError
 	switch {

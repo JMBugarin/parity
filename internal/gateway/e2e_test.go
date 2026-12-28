@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"go.uber.org/goleak"
 
@@ -189,8 +190,9 @@ func TestStopStringAcrossSplice(t *testing.T) {
 	c := cluster(t)
 	base := call{content: "stop strings", maxTokens: 120, stream: true, ignoreEOS: true}
 	ref, _ := expected(c, base)
-	// A stop string made of the end of token 30's text and the start of
-	// token 31's, so it straddles the splice after token 30.
+	// A stop string made of the end of one token and the start of
+	// the next, with its first match across the actual cut.
+	cut := 0
 	stop := ""
 	var pieces []string
 	ds := detsim.NewDecodeStream(c.Engines[0].Vocab, c.Engines[0].Vocab.ChatPrompt([]detsim.Message{{Role: "user", Content: base.content}}), true, false)
@@ -199,15 +201,21 @@ func TestStopStringAcrossSplice(t *testing.T) {
 	}
 	for i := 30; i < len(pieces)-1 && stop == ""; i++ {
 		if len(pieces[i]) >= 2 && len(pieces[i+1]) >= 2 {
-			stop = pieces[i][len(pieces[i])-2:] + pieces[i+1][:2]
+			candidate := pieces[i][len(pieces[i])-2:] + pieces[i+1][:2]
+			if utf8.ValidString(candidate) && !strings.Contains(strings.Join(pieces[:i+1], ""), candidate) {
+				stop, cut = candidate, i+1
+			}
 		}
 	}
 	if stop == "" {
-		t.Skip("no suitable stop string")
+		t.Fatal("no suitable stop string")
 	}
 	base.stop = []string{stop}
-	base.fault = "1:die@31"
+	base.fault = fmt.Sprintf("1:die@%d", cut)
 	got := checkAgainstReference(t, c, base)
+	if len(got.Usage.Parity.Attempts) != 2 || got.Usage.Parity.Attempts[1].StartAt != cut {
+		t.Fatal(got.Usage.Parity)
+	}
 	if got.Finish != "stop" || got.StopReason != stop {
 		t.Fatalf("finish %q stop_reason %v", got.Finish, got.StopReason)
 	}
