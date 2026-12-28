@@ -3,10 +3,19 @@ Description: Independent time limit for the disposable Parity CPU experiment in 
 Parameters:
   AlarmAt:
     Type: String
+    Description: UTC, for example 2026-12-28T04:00:00. The topic gets the warning at this time.
   NodesAt:
     Type: String
+    Description: UTC. From this time, delete the node group every 15 minutes.
   ClusterAt:
     Type: String
+    Description: UTC. From this time, delete the cluster every 15 minutes.
+  StopAt:
+    Type: String
+    Description: UTC. End of the deletions. Do not use the cluster name again before this time.
+  Topic:
+    Type: String
+    Description: ARN of an SNS topic with a confirmed subscription
 Resources:
   Group:
     Type: AWS::Scheduler::ScheduleGroup
@@ -55,6 +64,7 @@ Resources:
       EvaluationPeriods: 1
       Period: 300
       TreatMissingData: notBreaching
+      AlarmActions: [!Ref Topic]
   Marker:
     Type: AWS::Scheduler::Schedule
     Properties:
@@ -70,20 +80,25 @@ Resources:
     Properties:
       GroupName: !Ref Group
       FlexibleTimeWindow: {Mode: 'OFF'}
-      ScheduleExpression: !Sub 'at(${NodesAt})'
+      ScheduleExpression: rate(15 minutes)
+      StartDate: !Sub '${NodesAt}Z'
+      EndDate: !Sub '${StopAt}Z'
       Target:
         Arn: arn:aws:scheduler:::aws-sdk:eks:deleteNodegroup
         RoleArn: !GetAtt Execution.Arn
         Input: '{"ClusterName":"parity-e4-cpu","NodegroupName":"workers"}'
-        RetryPolicy: {MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 15}
+        RetryPolicy: {MaximumRetryAttempts: 0}
   RetireCluster:
     Type: AWS::Scheduler::Schedule
     Properties:
       GroupName: !Ref Group
       FlexibleTimeWindow: {Mode: 'OFF'}
-      ScheduleExpression: !Sub 'at(${ClusterAt})'
+      # EKS refuses to delete a cluster that still has nodes, so one call is not enough.
+      ScheduleExpression: rate(15 minutes)
+      StartDate: !Sub '${ClusterAt}Z'
+      EndDate: !Sub '${StopAt}Z'
       Target:
         Arn: arn:aws:scheduler:::aws-sdk:eks:deleteCluster
         RoleArn: !GetAtt Execution.Arn
         Input: '{"Name":"parity-e4-cpu"}'
-        RetryPolicy: {MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 15}
+        RetryPolicy: {MaximumRetryAttempts: 0}
