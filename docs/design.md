@@ -23,25 +23,25 @@ Code: `internal/gateway` (HTTP), `internal/splice` (per-request state), `interna
 
 ## Request lifecycle
 
-1. **Validate.** `n > 1`, beam search and logprobs are rejected with 400.
+1. **Validate.** A body that is not a JSON object, `n > 1`, beam search and logprobs are rejected with 400. A body over 8 MiB gets 413, and one that does not arrive in time gets 408.
 2. **Render once.** The client body goes to `POST /v1/chat/completions/render` on any replica, with `stream: false`. The result has the prompt token IDs and the resolved `sampling_params` (`max_tokens`, `stop`, temperature, seed). A failed render is retried on another replica; a 4xx is returned to the client.
 3. **Attempts.** Each attempt is one `POST /inference/v1/generate` with `stream: true`, `output_mode: "text"`, `stream_options.include_usage`, and:
    - `token_ids` = prompt ++ committed tokens;
    - `max_tokens` = original − committed, `min_tokens` reduced the same way;
    - `stop` removed and `output_text_buffer_length: 0`, because stop strings are enforced by the gateway;
-   - `X-Request-Id: <id>-a<k>` (vLLM's engine ID becomes `generate-tokens-<id>-a<k>`, which is what abort needs), `X-Parity-Attempt: k`, and `traceparent`.
+   - `X-Request-Id: <session>-a<k>`, `X-Parity-Attempt: k`, and `traceparent`. `<session>` is the client's own `X-Request-Id` plus a random suffix, so two requests that share an ID cannot abort each other. vLLM's engine ID becomes `generate-tokens-<session>-a<k>`, which is what abort needs.
 4. **Stream.** Each chunk's tokens are committed or held (below), committed text goes through the stop matcher and on to the client as an OpenAI `chat.completion.chunk`. With `return_token_ids` the chunk carries the committed IDs too.
-5. **End.** `finish_reason` `stop` or `length` ends the request. The gateway sends the finish chunk, a usage chunk (with `usage.parity`: re-prefilled tokens, failovers, attempts) and `[DONE]`.
+5. **End.** Only a `finish_reason` of `stop` or `length`, or a stop string, ends the request normally. The gateway sends the finish chunk, a usage chunk (with `usage.parity`: re-prefilled tokens, failovers, attempts) and `[DONE]`.
 
-Response headers are delayed until the first committed output, so a request that fails before any token still gets a real HTTP status (502/503) rather than a 200 followed by an error event.
+Response headers are delayed until the first committed output, so a request that fails before any token still gets a real HTTP status (502, 503 or 504) rather than a 200 followed by an error event.
 
 ## The commit rule
 
 vLLM's text mode releases text only at token boundaries where the decoded string is complete: a token that ends inside a multi-byte character streams with `text: ""`, and the character arrives with the token that completes it (`docs/evidence/M0`). So:
 
 - A token whose chunk carries text is fully reflected in the text sent. It is **committed**: sent to the client (with its ID), counted in usage, and part of any resume prompt.
-- A token whose chunk has no text is **tentative**. It is held until a later chunk carries text, or the stream finishes.
-- On a failure, tentative tokens are dropped. The resume prompt ends on a clean character boundary, and the new replica regenerates the dropped tokens.
+- A token whose chunk has no text is **tentative**. It is held until a later chunk carries text, or the stream finishes with `stop` or `length`.
+- On a failure, which includes a `finish_reason` of `abort` or `error`, tentative tokens are dropped. The resume prompt ends on a clean character boundary, and the new replica regenerates the dropped tokens.
 
 This matters because of what vLLM v0.34.0 does with a prompt that ends mid-character: its detokenizer primes `DecodeStream` with the whole prompt in one step, and when that step ends in U+FFFD it never sets the prefix, so the first emission after it is the decode of the **entire prompt**. A naive splice (commit every token on arrival) leaks the prompt into the client stream whenever a failure lands inside 🦊 or 日本. detsim reproduces this detokenizer, and the `naive-text` mutation shows the checker catching it.
 
@@ -52,12 +52,13 @@ The commit rule rests on an engine property. To keep the gateway safe against en
 - decode(prompt tail ++ committed) − decode(prompt tail) is compared with the text already accepted. The prompt tail gives tokenizers that drop a leading space at sequence start the same context they have mid-stream.
 - **Equal**: nothing to do. This is the normal case on vLLM.
 - **Longer, same prefix**: the old replica held text it never sent. The missing suffix is emitted (through the stop matcher) before the new replica's first text.
-- **Ends in U+FFFD**: the resume prompt ends inside a character (possible with multi-token chunks). The new replica's first text chunk, which would repeat the prompt, is replaced with the exact decode of the committed tokens; later chunks are trusted again.
-- **Conflict**: counted in `parity_continuity_violations_total{kind="text_conflict"}` and the engine's text is used as is.
+- **Ends in U+FFFD**: the resume prompt ends inside a character (possible with multi-token chunks). The new replica's first text chunk, which would repeat the prompt, is replaced with the exact decode of the committed tokens, as far as that chunk has released it. Later chunks are trusted again. If the chunk does not fit the decode, the attempt fails.
+- **Conflict**: counted in `parity_continuity_violations_total{kind="text_conflict"}`. The engine's text is used as is, unless the resume prompt also ends inside a character. Then the attempt fails.
+- **No answer**: the attempt fails. A resume point that was not checked could put the prompt into the client's stream. An engine without `/detokenize` needs `--verify-splice=false`, which is safe only if it sends one token per event.
 
 `/detokenize` does not skip special tokens, while streamed text does; a special token inside committed output shows up as a conflict, not as wrong text.
 
-The check runs concurrently with the new attempt's prefill and is awaited before its first chunk is processed.
+The check runs concurrently with the new attempt's prefill and is awaited before its first chunk is processed, even if that chunk is only a finish.
 
 ## Failure detection
 
@@ -68,21 +69,25 @@ The check runs concurrently with the new attempt's prefill and is awaited before
 | Connection refused, HTTP 5xx, 408, 429 when starting an attempt | `connect`, `5xx` | retry | splice |
 | `data: {"error": …}` event | `error_event` | retry | splice |
 | `finish_reason: "abort"` or `"error"` the gateway did not ask for | `engine_abort`, `engine_error` | retry | splice |
-| No event within the stall timeout | `stall` | retry | splice |
-| Replica leaves the ready set or turns terminating | `drain` | — | splice after `--drain-grace` |
+| No token within the first-token timeout, or no event within the stall timeout | `stall` | retry | splice |
+| More tokens than `max_tokens` allows | `overrun` | retry | splice |
+| The splice-time check fails | `verify` | — | splice |
+| Replica leaves the ready set or turns terminating | `drain` | retry after `--drain-grace` | splice after `--drain-grace` |
 | HTTP 4xx | — | returned to the client | — |
 
-The **stall timeout** is 10× the replica's inter-token p99 (rolling 512 gaps), clamped to `[--stall-min, --stall-max]` (100 ms – 2 s), and `--stall-max` until 32 gaps have been seen. The first token waits `--first-token-timeout` (30 s), since prefill of a long prompt is not a stall. The watchdog runs only while the reader is waiting on the network, not while the session is blocked writing to a slow client, so client backpressure cannot cause a false stall.
+The **stall timeout** is 10× the replica's inter-token p99 (rolling 512 gaps), clamped to `[--stall-min, --stall-max]` (100 ms – 2 s), and `--stall-max` until 32 gaps have been seen. The first token has `--first-token-timeout` (30 s) from dispatch, response headers included, since prefill of a long prompt is not a stall. The watchdog runs only while the reader is waiting on the network, not while the session is blocked writing to a slow client, so client backpressure cannot cause a false stall.
 
-**Budgets.** At most `--max-retries` (2) retries before the first committed token and `--max-splices` (2) splices after it, all inside `--request-timeout`. A spent budget ends the stream with an SSE error event (or an HTTP error if nothing was sent). Nothing is resent after `finish_reason` `stop` or `length`.
+**Budgets.** At most `--max-retries` (2) retries before the first committed token and `--max-splices` (2) splices after it. Zero turns either off. A spent budget ends the stream with an SSE error event (or an HTTP error if nothing was sent). So does a failure after the last allowed token, because whether the engine meant `stop` or `length` is then unknown. Nothing is resent after `finish_reason` `stop` or `length`. A stream on a draining replica stays there if its budget is spent or no other replica is up.
+
+**Deadline.** `--request-timeout` (10 min) covers a request from its headers to its last byte. It is also set on the connection, so a client that stops sending or reading cannot hold a handler. Work stops up to 1 s earlier, which leaves time to send a 504, or an error event and `[DONE]` if output has started.
 
 ## Fencing and aborts
 
 Every attempt has its own reader goroutine, which forwards chunks tagged with the attempt number into the session's single event channel. The session drops chunks from any attempt but the current one. Abandoning an attempt cancels its HTTP request (vLLM aborts requests whose client disconnects) and, depending on the reason:
 
 - `stall`, `drain`: `POST /inference/v1/abort_requests` to the old replica, awaited for at most `--abort-timeout` (250 ms) **before** the new attempt starts. A slow replica that was only stalling would otherwise keep generating, and its late chunks are exactly the duplicates fencing exists for.
-- `reset`, `eof`: the same abort in the background, in case a middlebox cut a connection to a live engine.
-- stop string matched, client cancelled: abort in the background; the request is over.
+- `reset`, `eof`, `overrun`, `verify`: the same abort in the background. For the first two, a middlebox may have cut a connection to a live engine.
+- stop string matched, client cancelled, deadline passed: abort in the background; the request is over.
 
 A finished attempt's reader drains the rest of the body (usage and `[DONE]`) so the connection is reused.
 
@@ -98,7 +103,7 @@ Engines get `stop_token_ids` only. The gateway's `StopMatcher` sees the committe
 
 ## Balancing and health
 
-Replicas come from a static list, a headless-service DNS name, or a Service's EndpointSlices (which also report `terminating`, so a pod in its grace period drains instead of disappearing). Picks go to ready, healthy, non-draining replicas by least outstanding attempts (or round robin), avoiding replicas that already failed this request. A connection-level failure ejects a replica from new picks for 2 s or until a health probe succeeds; ejection only orders the choice, so a request is never left with nowhere to go while some replica is up. Active probes hit `/health` every second.
+Replicas come from a static list, a headless-service DNS name, or a Service's EndpointSlices (which also report `terminating`, so a pod in its grace period drains instead of disappearing). A replica that stops being ready drains too, and counts as a new one when it comes back. Picks go to ready, healthy, non-draining replicas by least outstanding attempts (or round robin), avoiding replicas that already failed this request. A connection-level failure ejects a replica from new picks for 2 s or until a health probe succeeds; ejection only orders the choice, so a request is never left with nowhere to go while some replica is up. Active probes hit `/health` every second.
 
 ## Gateway shutdown
 
@@ -106,7 +111,7 @@ On SIGTERM the gateway fails `/ready`, keeps serving for `--shutdown-delay` (5 s
 
 ## Passthrough mode
 
-`--mode passthrough` forwards `/v1/chat/completions` unchanged to one replica and relays the events, retrying only before the response starts. It is the baseline a plain load balancer gives, used as the control in E4.
+`--mode passthrough` forwards `/v1/chat/completions` unchanged to one replica and relays the events, retrying only before the response starts. A stream that ends without a finish reason gets an error event before `[DONE]` and counts as failed. It is the baseline a plain load balancer gives, used as the control in E4.
 
 ## Tracing and metrics
 
