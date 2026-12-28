@@ -193,6 +193,7 @@ func readJSON(t *Transcript, b []byte) {
 				Content string `json:"content"`
 			} `json:"message"`
 			FinishReason string `json:"finish_reason"`
+			StopReason   any    `json:"stop_reason"`
 			TokenIDs     []int  `json:"token_ids"`
 		} `json:"choices"`
 		Usage *Usage `json:"usage"`
@@ -204,6 +205,7 @@ func readJSON(t *Transcript, b []byte) {
 	t.Text = r.Choices[0].Message.Content
 	t.IDs = r.Choices[0].TokenIDs
 	t.Finish = r.Choices[0].FinishReason
+	t.StopReason = r.Choices[0].StopReason
 	t.Usage = r.Usage
 	t.Done = true
 }
@@ -221,6 +223,7 @@ type Expected struct {
 	Text         string
 	IDs          []int
 	Finish       string
+	StopReason   any
 	PromptTokens int
 }
 
@@ -312,6 +315,9 @@ func Check(t *Transcript, want *Expected, decoded string, skipDecode bool) []Vio
 		if t.Finish != want.Finish {
 			add("finish_mismatch", "got %q want %q", t.Finish, want.Finish)
 		}
+		if t.StopReason != want.StopReason {
+			add("stop_mismatch", "stop reason %v want %v", t.StopReason, want.StopReason)
+		}
 	}
 	if !skipDecode && t.Text != decoded {
 		i := firstDiff(t.Text, decoded)
@@ -324,6 +330,9 @@ func Check(t *Transcript, want *Expected, decoded string, skipDecode bool) []Vio
 		if want != nil && want.PromptTokens > 0 && t.Usage.PromptTokens != want.PromptTokens {
 			add("usage_mismatch", "prompt_tokens %d want %d", t.Usage.PromptTokens, want.PromptTokens)
 		}
+	}
+	if u := t.Usage; u != nil && u.TotalTokens != u.PromptTokens+u.CompletionTokens {
+		add("usage_mismatch", "total_tokens %d but %d + %d", u.TotalTokens, u.PromptTokens, u.CompletionTokens)
 	}
 	return out
 }

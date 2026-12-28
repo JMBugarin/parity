@@ -46,10 +46,10 @@ func DetsimExpected(m *detsim.Model, prompt []int, maxTokens int, sp detsim.Samp
 	if stopped {
 		e.Finish = "stop"
 	}
-	if i, cut, _ := StopCut(pieces, stops, include); i >= 0 {
+	if i, cut, stop := StopCut(pieces, stops, include); i >= 0 {
 		e.IDs = toks[:i+1]
 		e.Text = strings.Join(pieces[:i+1], "")[:cut]
-		e.Finish = "stop"
+		e.Finish, e.StopReason = "stop", stop
 		return e
 	}
 	e.IDs = toks

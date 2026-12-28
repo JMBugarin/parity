@@ -454,8 +454,8 @@ func TestStopStringsCountAfterMinTokens(t *testing.T) {
 			}
 		},
 	}))
-	if vs := checker.Check(got, &checker.Expected{Text: "abc", IDs: []int{2, 3, 4, 5}, Finish: "stop"}, "", true); len(vs) > 0 || got.StopReason != "d" {
-		t.Fatal(vs, got.StopReason)
+	if vs := checker.Check(got, &checker.Expected{Text: "abc", IDs: []int{2, 3, 4, 5}, Finish: "stop", StopReason: "d"}, "", true); len(vs) > 0 {
+		t.Fatal(vs)
 	}
 }
 

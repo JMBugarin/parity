@@ -10,6 +10,15 @@ import (
 	"github.com/JMBugarin/parity/internal/detsim"
 )
 
+func read(events ...string) *Transcript {
+	w := httptest.NewRecorder()
+	w.Header().Set("Content-Type", "text/event-stream")
+	for _, ev := range events {
+		_, _ = w.WriteString("data: " + ev + "\n\n")
+	}
+	return Read(w.Result(), time.Now())
+}
+
 func TestStreamEndings(t *testing.T) {
 	const (
 		text  = `{"choices":[{"delta":{"content":"a"},"token_ids":[2]}]}`
@@ -32,20 +41,43 @@ func TestStreamEndings(t *testing.T) {
 		{"two done", []string{text, stop, done, done}, "malformed"},
 		{"data after done", []string{text, stop, done, usage}, "malformed"},
 	} {
-		w := httptest.NewRecorder()
-		w.Header().Set("Content-Type", "text/event-stream")
-		for _, ev := range c.events {
-			_, _ = w.WriteString("data: " + ev + "\n\n")
-		}
-		got := Read(w.Result(), time.Now())
 		var kinds []string
-		for _, v := range Check(got, nil, "", true) {
+		for _, v := range Check(read(c.events...), nil, "", true) {
 			if v.Kind != "usage_mismatch" {
 				kinds = append(kinds, v.Kind)
 			}
 		}
 		if strings.Join(kinds, ",") != c.kinds {
 			t.Errorf("%s: got %v, want %q", c.name, kinds, c.kinds)
+		}
+	}
+}
+
+// TestUsageAndStopReason changes one field of a correct answer at a time.
+func TestUsageAndStopReason(t *testing.T) {
+	const (
+		text   = `{"choices":[{"delta":{"content":"a"},"token_ids":[2]}]}`
+		stop   = `{"choices":[{"delta":{},"finish_reason":"stop","stop_reason":"b"}]}`
+		length = `{"choices":[{"delta":{},"finish_reason":"length"}]}`
+		usage  = `{"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}}`
+	)
+	byStop := &Expected{Text: "a", IDs: []int{2}, Finish: "stop", StopReason: "b", PromptTokens: 3}
+	atLimit := &Expected{Text: "a", IDs: []int{2}, Finish: "length", PromptTokens: 3}
+	for _, c := range []struct {
+		name, finish, usage string
+		want                *Expected
+		kind                string
+	}{
+		{"stop string", stop, usage, byStop, ""},
+		{"token limit", length, usage, atLimit, ""},
+		{"total of zero", stop, strings.Replace(usage, ":4", ":0", 1), byStop, "usage_mismatch"},
+		{"another stop string", strings.Replace(stop, `"b"`, `"c"`, 1), usage, byStop, "stop_mismatch"},
+		{"no stop string", strings.Replace(stop, `"b"`, "null", 1), usage, byStop, "stop_mismatch"},
+		{"stop string at the limit", strings.Replace(stop, `"stop"`, `"length"`, 1), usage, atLimit, "stop_mismatch"},
+	} {
+		vs := Check(read(text, c.finish, c.usage, "[DONE]"), c.want, "a", false)
+		if c.kind == "" && len(vs) > 0 || c.kind != "" && (len(vs) != 1 || vs[0].Kind != c.kind) {
+			t.Errorf("%s: got %v, want %q", c.name, vs, c.kind)
 		}
 	}
 }
