@@ -20,6 +20,10 @@ patches:
       - op: add
         path: /spec/template/spec/containers/0/lifecycle
         value: {preStop: {sleep: {seconds: 2}}}
+      # Longer than preStop and the longest drain together.
+      - op: add
+        path: /spec/template/spec/terminationGracePeriodSeconds
+        value: 45
   - target: {kind: Deployment, name: parity-gateway}
     patch: |-
       - op: replace
@@ -32,4 +36,6 @@ patches:
         value: ["--itl=12ms", "--sigterm=drain", "--drain-timeout=20s"]
       - op: replace
         path: /spec/template/spec/containers/0/lifecycle
+        # Safe only while the lifetime of a cached DNS record (5 s on EKS) and the
+        # gateway's 1 s poll together are shorter.
         value: {preStop: {sleep: {seconds: 10}}}
