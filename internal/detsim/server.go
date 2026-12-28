@@ -172,7 +172,12 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, "detsim_faults_total %d\n", st.Faults.Load())
 	fmt.Fprintf(w, "detsim_generation_tokens_total %d\n", st.Tokens.Load())
 	fmt.Fprintf(w, "detsim_prompt_tokens_total %d\n", st.PromptTokens.Load())
-	fmt.Fprintf(w, "detsim_prefix_cache_hit_tokens_total %d\n", st.CachedTokens.Load())
+	queries := int64(0)
+	if s.cfg.CacheBlocks > 0 {
+		queries = st.PromptTokens.Load()
+	}
+	fmt.Fprintf(w, "vllm:prefix_cache_queries_total{model_name=%q} %d\n", s.cfg.ModelName, queries)
+	fmt.Fprintf(w, "vllm:prefix_cache_hits_total{model_name=%q} %d\n", s.cfg.ModelName, st.CachedTokens.Load())
 	d := 0
 	if s.draining.Load() {
 		d = 1

@@ -22,7 +22,7 @@ def post(url, body, headers=None):
 def hits(engine):
     with urllib.request.urlopen(engine + "/metrics", timeout=5) as response:
         metrics = response.read().decode()
-    m = re.search(r"^(?:detsim_prefix_cache_hit_tokens_total|vllm:prefix_cache_hits_total(?:\{[^}]*\})?) (\S+)", metrics, re.M)
+    m = re.search(r"^vllm:prefix_cache_hits_total(?:\{[^}]*\})? (\S+)", metrics, re.M)
     if not m:
         raise ValueError("No cache counters")
     return int(float(m[1]))
