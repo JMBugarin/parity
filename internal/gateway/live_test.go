@@ -346,13 +346,78 @@ func TestLiveVLLM(t *testing.T) {
 	}
 }
 
+// The general checker also accepts multi-choice chat. A live comparison
+// expects a single choice, followed by a separate usage frame on success.
 func readLive(resp *http.Response) *checker.Transcript {
-	x := checker.ReadIDs(resp, time.Now())
+	var raw bytes.Buffer
+	copyResp := *resp
+	copyResp.Body = io.NopCloser(io.TeeReader(resp.Body, &raw))
+	x := checker.ReadIDs(&copyResp, time.Now())
 	if !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
 		x.Malformed = append(x.Malformed, "expected SSE")
+		return x
+	}
+	rd := sse.NewReader(&raw, 0)
+	finished, terminal := false, false
+	for {
+		ev, err := rd.Next()
+		if err != nil || string(ev.Data) == "[DONE]" {
+			break
+		}
+		var frame struct {
+			Choices []struct {
+				Index  *int           `json:"index"`
+				Finish *string        `json:"finish_reason"`
+				Delta  map[string]any `json:"delta"`
+			} `json:"choices"`
+			Error any            `json:"error"`
+			Usage *checker.Usage `json:"usage"`
+		}
+		if json.Unmarshal(ev.Data, &frame) != nil {
+			x.Malformed = append(x.Malformed, "invalid chat frame")
+			continue
+		}
+		switch {
+		case terminal:
+			x.Malformed = append(x.Malformed, "data after usage or error")
+		case frame.Error != nil && !finished && frame.Usage == nil && len(frame.Choices) == 0:
+			terminal = true
+		case frame.Usage != nil && finished && len(frame.Choices) == 0:
+			terminal = true
+		case !finished && len(frame.Choices) == 1 && frame.Usage == nil && frame.Error == nil:
+			c := frame.Choices[0]
+			if c.Index == nil || *c.Index != 0 || c.Delta == nil || c.Finish != nil && *c.Finish == "" {
+				x.Malformed = append(x.Malformed, "invalid choice")
+			}
+			finished = c.Finish != nil
+		default:
+			x.Malformed = append(x.Malformed, "unexpected chat frame")
+		}
 	}
 	return x
 }
+
+func TestLiveFrames(t *testing.T) {
+	const finish = `data: {"choices":[{"index":0,"delta":{"content":"a"},"token_ids":[1],"finish_reason":"length"}]}` + "\n\n"
+	const usage = `data: {"choices":[],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}` + "\n\n"
+	const done = "data: [DONE]\n\n"
+	for i, body := range []string{
+		finish + usage + done,
+		"data: {}\n\n" + finish + usage + done,
+		finish + usage + usage + done,
+		finish + finish + usage + done,
+		finish + usage + done + done,
+		strings.Replace(finish, `"index":0`, `"index":1`, 1) + usage + done,
+	} {
+		w := httptest.NewRecorder()
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, body)
+		if err := checkLive(readLive(w.Result()), nil, false); (err == nil) != (i == 0) {
+			t.Errorf("case %d: %v", i, err)
+		}
+	}
+}
+
 func TestExtraCount(t *testing.T) {
 	g := serve(t, Config{}, splice.Config{}, replica{rendered: upTo(3), generate: func(w http.ResponseWriter, r *http.Request) {
 		if firstAttempt(r) {
