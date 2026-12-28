@@ -1,5 +1,6 @@
 """Measure client-observed resume gaps with two idle local replicas. See docs/e2.md."""
 import argparse
+import http.client
 import json
 import math
 import re
@@ -140,7 +141,7 @@ def measure(engine, path):
                 for warm in (bool(rep % 2), not rep % 2):
                     try:
                         row = sample(engine, size, rep, warm)
-                    except (OSError, ValueError, KeyError, TypeError) as error:
+                    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError) as error:
                         failed += 1
                         row = dict(engine=engine, size=size, repetition=rep, warm=warm,
                                    error=repr(error))

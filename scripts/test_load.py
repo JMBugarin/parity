@@ -25,6 +25,26 @@ sys.path.insert(0, str(ROOT / "deploy/rolling"))
 import client  # noqa: E402
 
 
+@contextlib.contextmanager
+def serve(answer):
+    """Give each POST request to answer, on a free port."""
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            answer(self)
+            self.close_connection = True
+
+        def log_message(self, *_):
+            pass
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        yield f"http://127.0.0.1:{server.server_port}"
+        server.shutdown()
+
+
 class LocalTests(unittest.TestCase):
     def start(self, engine, *gateways):
         """Start two engines, and a gateway for each list of flags. Return their URLs."""
@@ -89,6 +109,19 @@ class ResumeGapTests(LocalTests):
         self.assertEqual(path.read_text().count("or prefix hits"), 8)
         with self.assertRaisesRegex(ValueError, "failed request"):
             e2.report(self.tmp)
+
+
+    def test_a_cut_response_is_a_row(self):
+        def cut(handler):
+            handler.send_response(200)
+            handler.send_header("Transfer-Encoding", "chunked")
+            handler.end_headers()
+            handler.wfile.write(b"ff\r\ndata: {")
+
+        path = self.tmp / "detsim.jsonl"
+        with serve(cut) as url, patch.object(e2, "GATEWAY", url):
+            self.assertEqual(e2.measure("detsim", path), 8)
+        self.assertEqual(path.read_text().count("IncompleteRead"), 8)
 
 
 class GapReportTests(unittest.TestCase):
@@ -182,26 +215,20 @@ class RollingTests(LocalTests):
         """The first stream trickles, the second gets an error and the others stop after a token."""
         numbers, over = itertools.count(), threading.Event()
 
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def do_POST(self):
-                self.rfile.read(int(self.headers["Content-Length"]))
-                number = next(numbers)
-                self.send_response(502 if number == 1 else 200)
-                self.end_headers()
-                self.wfile.write(b"no engine" if number == 1 else f"data: {json.dumps(chunk([1]))}\n".encode())
-                with contextlib.suppress(OSError):
-                    while number != 1 and not over.wait(0.02):
-                        self.wfile.write(b": wait\n" * (number == 0))
+        def answer(handler):
+            number = next(numbers)
+            handler.send_response(502 if number == 1 else 200)
+            handler.send_header("Connection", "close")
+            handler.end_headers()
+            handler.wfile.write(b"no engine" if number == 1 else f"data: {json.dumps(chunk([1]))}\n".encode())
+            with contextlib.suppress(OSError):
+                while number != 1 and not over.wait(0.02):
+                    handler.wfile.write(b": wait\n" * (number == 0))
 
-            def log_message(self, *_):
-                pass
-
-        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-            threading.Thread(target=server.serve_forever, daemon=True).start()
+        with serve(answer) as url:
             with patch.object(client, "LIMIT", client.SECOND):
-                rows = self.load(f"http://127.0.0.1:{server.server_port}", "splice")
+                rows = self.load(url, "splice")
             over.set()
-            server.shutdown()
         self.assertEqual(len(rows), 18)
         self.assertEqual(rows[0][5], "TimeoutError: the stream took too long")
         self.assertEqual(rows[1][5], "HTTP 502: no engine")
