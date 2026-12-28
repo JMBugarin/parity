@@ -114,6 +114,7 @@ func TestSchedules(t *testing.T) {
 		mu         sync.Mutex
 		done       = map[string]int{}
 		violations = map[string]int{}
+		counted    = map[string]int{} // By the gateway itself.
 		bad        int
 	)
 	model := detsim.New(detsim.Config{Seed: 11, EOSPeriod: 300})
@@ -166,6 +167,18 @@ func TestSchedules(t *testing.T) {
 						t.Fatalf("schedule %d, fault %q: attempts ended with %q, want %q", i, s.call.fault, ends, s.ends)
 					}
 				}
+				mu.Lock()
+				defer mu.Unlock()
+				for _, c := range []*harness.Cluster{calm, stalls} {
+					for _, line := range metrics(c, "parity_continuity_violations_total{") {
+						var kind string
+						var n int
+						if _, err := fmt.Sscanf(line, "parity_continuity_violations_total{kind=%q} %d", &kind, &n); err != nil {
+							t.Errorf("%s: %v", line, err)
+						}
+						counted[kind] += n
+					}
+				}
 			})
 		}
 	})
@@ -185,7 +198,8 @@ func TestSchedules(t *testing.T) {
 	t.Logf("%d streams, %d with two attempts, %d with three, %d with a stop string across the first fault, %d with a refused check",
 		n, attempts[2], attempts[3], stops, refused)
 	t.Logf("%d of %d streams break a rule: %v", bad, n, violations)
-	if bad > 0 {
+	t.Logf("the gateway counted %v", counted)
+	if bad > 0 || !maps.Equal(counted, map[string]int{"text_conflict": 0, "usage_mismatch": 0}) {
 		t.Fail()
 	}
 }
