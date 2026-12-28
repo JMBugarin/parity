@@ -51,4 +51,12 @@ Resuming generation with the prompt plus the output so far (the splice's request
 
 The cause is in v0.34.0's `FastIncrementalDetokenizer`: it primes `tokenizers.decoders.DecodeStream(ids=prompt_token_ids)` in one step. When the prompt's decoded text ends in U+FFFD (an incomplete character), that step emits nothing and never sets the stream's prefix, so the first complete emission returns the decode of the whole prompt. A naive token-level splice therefore leaks the prompt into the client's stream whenever it lands inside a character.
 
-Consequence for the design: the gateway commits a token only once the engine has released its text, and a resume prompt contains committed tokens only. Splices never land inside a character, and the case is covered by detsim, which reproduces this detokenizer (`internal/detsim/detok.go`, `TestDecodeStreamReproducesVLLM`).
+The slow detokenizer (`detokenize_incrementally` in `vllm/tokenizers/detokenizer_utils.py`, used when there is no fast tokenizer) goes wrong in the other direction. It returns the new text past the length of the old text, and `…\uFFFD` is as long as `…🦊`, so the finished character is never sent. This comes from the v0.34.0 source and from running that function over byte tokens, not from a live server:
+
+| Prompt ends with | Text sent for the bytes of `🦊🦊c é日` that follow |
+|---|---|
+| `ab` | `🦊🦊c é日` |
+| `ab` and 1, 2 or 3 bytes of the first 🦊 | `🦊c é日` |
+| `ab🦊` and 1, 2 or 3 bytes of the second 🦊 | `c é日` |
+
+Consequence for the design: the gateway commits a token only once the engine has released its text, and a resume prompt contains committed tokens only. With one token per chunk, splices never land inside a character. A chunk of several tokens can still end inside one, and then the gateway repairs the text (`docs/design.md`). detsim reproduces the fast detokenizer (`internal/detsim/detok.go`, `TestDecodeStreamReproducesVLLM`), and `TestResumeInsideCharacters` covers both.

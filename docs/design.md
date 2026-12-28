@@ -51,14 +51,28 @@ The commit rule rests on an engine property. To keep the gateway safe against en
 
 - decode(prompt tail ++ committed) − decode(prompt tail) is compared with the text already accepted. The prompt tail gives tokenizers that drop a leading space at sequence start the same context they have mid-stream.
 - **Equal**: nothing to do. This is the normal case on vLLM.
-- **Longer, same prefix**: the old replica held text it never sent. The missing suffix is emitted (through the stop matcher) before the new replica's first text.
-- **Ends in U+FFFD**: the resume prompt ends inside a character (possible with multi-token chunks). The new replica's first text chunk, which would repeat the prompt, is replaced with the exact decode of the committed tokens, as far as that chunk has released it. Later chunks are trusted again. If the chunk does not fit the decode, the attempt fails.
+- **Longer, same prefix**: the old replica held text it never sent. The missing suffix is emitted (through the stop matcher) before the new replica's first text, without the names of special tokens.
+- **Ends in U+FFFD**: the resume prompt ends inside a character (possible with multi-token chunks). See below.
 - **Conflict**: counted in `parity_continuity_violations_total{kind="text_conflict"}`. The engine's text is used as is, unless the resume prompt also ends inside a character. Then the attempt fails.
 - **No answer**: the attempt fails. A resume point that was not checked could put the prompt into the client's stream. An engine without `/detokenize` needs `--verify-splice=false`, which is safe only if it sends one token per event.
 
-`/detokenize` does not skip special tokens, while streamed text does; a special token inside committed output shows up as a conflict, not as wrong text.
+`/detokenize` does not skip special tokens, while streamed text does. So the comparison leaves out names of the form `<...>` and `[...]` if the texts only match without them, and never adds such a name as held text. vLLM holds back no other text, because the gateway keeps stop strings to itself.
 
 The check runs concurrently with the new attempt's prefill and is awaited before its first chunk is processed, even if that chunk is only a finish.
+
+### Resuming inside a character
+
+The new replica's own text is wrong at first, in a way that depends on its detokenizer (`docs/evidence/M0`). vLLM's fast one sends the whole prompt before the new text. Its slow one drops the character. So the gateway sends the decode of the tokens instead, and uses the replica's text only to see how much of that decode is out. The replica's text must be one of:
+
+- the decoded text itself,
+- the whole prompt and then the decoded text,
+- the decoded text without its first characters, at most as many as the prompt has after the text already sent.
+
+The decode stops at the last token that ends a character, and it leaves out the stop token, because vLLM sends neither.
+
+When a character repeats, several of these can fit, for example one 🦊 out of two. The gateway then sends what all of them share, and the next chunk or the finish decides. Once the replica's place is clear, its text is used as it is. An attempt whose text fits none of these fails, and so does one that finishes with text missing.
+
+The attempt also fails if a special token stands between the text sent and the unfinished character. The decode then cannot show whether its name belongs to the text.
 
 ## Failure detection
 
