@@ -13,7 +13,8 @@ import (
 	"time"
 )
 
-// Kubernetes replaces the token of a running pod.
+// Kubernetes replaces the token of a running pod, and a pod with two addresses
+// is in two slices.
 func TestWatchEndpointSlices(t *testing.T) {
 	tokens := make(chan string)
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -22,6 +23,8 @@ func TestWatchEndpointSlices(t *testing.T) {
 		case <-r.Context().Done():
 		}
 		_, _ = io.WriteString(w, `{"items":[
+			{"ports":[{"name":"http","port":8000}],"endpoints":[
+				{"addresses":["fd00::1"],"conditions":{"ready":true},"targetRef":{"name":"a"}}]},
 			{"ports":[{"name":"http","port":8000}],"endpoints":[
 				{"addresses":["10.0.0.2"],"conditions":{"ready":false,"terminating":true},"targetRef":{"name":"b"}},
 				{"addresses":["10.0.0.1"],"conditions":{"ready":true},"targetRef":{"name":"a"}}]}]}`)

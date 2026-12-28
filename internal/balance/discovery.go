@@ -1,6 +1,7 @@
 package balance
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -195,6 +196,10 @@ func fetchSlices(ctx context.Context, hc *http.Client, u, port string) ([]Endpoi
 			})
 		}
 	}
-	slices.SortFunc(eps, func(a, b Endpoint) int { return strings.Compare(a.Name, b.Name) })
-	return eps, nil
+	// A pod can be in two slices: for a moment, or with its IPv4 and its IPv6
+	// address.
+	slices.SortStableFunc(eps, func(a, b Endpoint) int {
+		return cmp.Or(strings.Compare(a.Name, b.Name), strings.Compare(a.URL, b.URL))
+	})
+	return slices.CompactFunc(eps, func(a, b Endpoint) bool { return a.Name == b.Name }), nil
 }
