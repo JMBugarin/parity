@@ -1,8 +1,16 @@
-"""Send deterministic demo traffic through the loopback-only observation stack."""
+"""Send deterministic demo traffic through the loopback-only observation stack.
+
+Prints a header row, and a row with what the gateway counted meanwhile.
+"""
 import concurrent.futures
 import json
+import re
 import time
 import urllib.request
+
+from evidence import header
+
+GATEWAY = "http://127.0.0.1:18081"
 
 
 def request(i):
@@ -10,7 +18,7 @@ def request(i):
     body = dict(model="detsim", messages=[dict(role="user", content=f"Story {i}")],
                 temperature=0, stream=True, max_tokens=64, ignore_eos=True,
                 return_token_ids=True, stream_options=dict(include_usage=True))
-    req = urllib.request.Request("http://127.0.0.1:18081/v1/chat/completions",
+    req = urllib.request.Request(GATEWAY + "/v1/chat/completions",
                                  json.dumps(body).encode(),
                                  {"Content-Type": "application/json", "X-Parity-Debug": "1",
                                   "X-Detsim-Fault": fault})
@@ -23,9 +31,23 @@ def request(i):
         raise RuntimeError(usage)
 
 
+def counters():
+    with urllib.request.urlopen(GATEWAY + "/metrics", timeout=5) as response:
+        found = re.findall(r"^(parity_\w+_total(?:\{.*\})?) (\S+)$", response.read().decode(), re.M)
+    return {name: int(float(value)) for name, value in found}
+
+
 if __name__ == "__main__":
+    print(json.dumps(header(experiment="E1", part="observe")))
+    before, streams = counters(), 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
         for batch in range(48):
-            list(pool.map(request, range(batch * 4, batch * 4 + 1 + batch % 6)))
+            streams += len(list(pool.map(request, range(batch * 4, batch * 4 + 1 + batch % 6))))
             time.sleep(0.5)
-    print("168 streams completed with the expected token and failover counts.")
+    after = counters()
+    counted = {name: after[name] - before.get(name, 0) for name in after}
+    violations = {name: n for name, n in counted.items() if "violations" in name}
+    print(json.dumps(dict(streams=streams, violations=violations,
+                          counters={name: n for name, n in counted.items() if n})))
+    if len(violations) != 2 or any(violations.values()):
+        raise SystemExit("The gateway counted a continuity violation, or has no counters for them")
