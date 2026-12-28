@@ -17,7 +17,7 @@ What Parity promises a client, under which conditions, and what it does not prom
 - The client's own connection dropping. There is no `Last-Event-ID` resume.
 - A gateway crash. Streams on a gateway that dies are lost; a gateway that is drained finishes them (`--shutdown-grace`).
 - `n > 1`, beam search, logprobs. The gateway rejects these with 400.
-- Tool-call parsing across a splice. The gateway returns the model's raw text.
+- Parsed tool calls, parsed reasoning, `echo` and `prompt_logprobs`. The gateway returns the model's raw text.
 - Structured outputs (`response_format`, required tools) across a splice. vLLM starts the grammar again for every request, so a failure after the first token ends the stream with an error.
 - Counters that start again on a new replica. Frequency and presence penalties see only the tokens after the splice, and a `bad_words` entry that is split by it is not blocked.
 - Moving KV cache between replicas. Parity re-prefills; E2 measures what that costs.
