@@ -150,7 +150,7 @@ class RollingTests(LocalTests):
             with self.subTest(mode):
                 rows = self.load(url, mode)
                 self.assertEqual([row[4:] for row in rows], [[0, None]] * 18)
-                rolling.check(dict(requests=rows, events=[[0.6, "restart"]]))
+                rolling.check(dict(action="restart", requests=rows, events=[dict(at=0.6, event="ready")]))
 
     def test_each_request_has_a_row(self):
         """The first stream trickles, the second gets an error and the others stop after a token."""
@@ -185,11 +185,35 @@ class RollingTests(LocalTests):
             self.assertAlmostEqual((end - planned) / client.SECOND, 1, delta=0.3)
             self.assertAlmostEqual((end - start) / client.SECOND, pause / client.SECOND, delta=0.1)
 
+    def test_double_kill(self):
+        """One command kills both engines, and the clock of the node gives the times."""
+        def pods(restarts):
+            return {name: {"status": {"containerStatuses": [
+                {"containerID": f"containerd://{name}{restarts}", "ready": True, "restartCount": restarts}]}}
+                for name in "ab"}
+
+        def on_node(*command):
+            commands.append(command)
+            if command[0] == "sh":
+                return ["100.5", "100.75"]
+            return {"a0": ["7"], "b0": ["8"], "a1": ["1970-01-01T00:01:41.123456789Z"],
+                    "b1": ["1970-01-01T00:01:42.5Z"]}[command[-1]]
+
+        commands = []
+        with (patch.object(rolling, "pods", side_effect=[pods(0)] * 3 + [pods(1)] * 2),
+              patch.object(rolling, "on_node", on_node), patch.object(rolling.time, "sleep")):
+            events = list(rolling.double_kill("detsim"))
+        self.assertEqual([c[-2:] for c in commands if c[0] == "sh"], [("7", "8")])
+        self.assertEqual(events, [dict(event="SIGKILL", pods=["a", "b"], before=100.5, after=100.75),
+                                  dict(event="ready", started=[101.123456, 102.5])])
+
     def test_report(self):
         slot = 62_500_000
         good = [[i * slot, i * slot + 1000, i * slot + 10**9, 12_510_000, i < 2, None] for i in range(400)]
-        rows = [dict(action=action, deployment=app, mode=mode, engine_pre_stop_s=pre_stop,
-                     events=[[5, "restart"], [20, "old pods gone"]], requests=good)
+        kill = dict(at=5, event="SIGKILL", pods=["a", "b"], before=100.0, after=100.01)
+        ready = dict(at=7, event="ready", started=[101.1, 101.2])
+        rows = [dict(action=action, deployment=app, mode=mode, engine_pre_stop_s=pre_stop, requests=good,
+                     events=[kill, ready] if action == "double_kill" else [dict(at=20, event="old pods gone")])
                 for action, app, mode, pre_stop, repeats in rolling.RUNS for _ in range(repeats)]
 
         def report(rows):
@@ -217,6 +241,19 @@ class RollingTests(LocalTests):
         ):
             with self.subTest(reason), self.assertRaisesRegex(ValueError, reason):
                 report([{**rows[0], "requests": requests}, *rows[1:]])
+
+        at = next(i for i, row in enumerate(rows) if row["action"] == "double_kill")
+        for reason, events in (
+            ("not two engines killed within 2 s", [
+                {**kill, "pods": ["a"]}, ready, dict(at=8.1, event="SIGKILL", pods=["b"], before=103.1, after=103.2),
+                dict(at=10, event="ready", started=[104.0])]),
+            ("not two engines killed within 2 s", [{**kill, "pods": ["a", "a"]}, ready]),
+            ("the gateway can know the first engine again", [
+                {**kill, "pods": ["a"]}, ready, dict(at=6.5, event="SIGKILL", pods=["b"], before=101.4, after=101.5),
+                dict(at=8, event="ready", started=[102.0])]),
+        ):
+            with self.subTest(events=events), self.assertRaisesRegex(ValueError, reason):
+                report([*rows[:at], {**rows[at], "events": events}, *rows[at + 1:]])
 
 
 if __name__ == "__main__":

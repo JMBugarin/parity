@@ -3,6 +3,7 @@ import json
 import subprocess
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 from evidence import header
@@ -34,15 +35,15 @@ def pods(app):
 
 def settled(app, old):
     kubectl("rollout", "status", "deployment/" + app, "--timeout=180s")
-    yield "ready"
+    yield dict(event="ready")
     kubectl("wait", "--for=delete", *("pod/" + name for name in old), "--timeout=90s")
-    yield "old pods gone"
+    yield dict(event="old pods gone")
 
 
 def restart(app):
     old = pods(app)
-    yield "restart"
     kubectl("rollout", "restart", "deployment/" + app)
+    yield dict(event="restart")
     yield from settled(app, old)
 
 
@@ -56,39 +57,49 @@ def evict(app):
             if "disruption budget" not in reply.stderr:
                 raise RuntimeError(reply.stderr)
             if not refused:
-                yield "eviction refused"
+                yield dict(event="eviction refused")
             refused += 1
             time.sleep(0.2)
-        yield "evicted"
+        yield dict(event="evicted")
     if not refused:
         raise RuntimeError("the budget let both pods go")
     yield from settled(app, old)
 
 
-def kill(app, pause=7):
-    """Send SIGKILL to each engine in turn, on the kind node.
+def on_node(*command):
+    return subprocess.check_output(["docker", "exec", CONTEXT.removeprefix("kind-") + "-control-plane",
+                                    *command], text=True).split()
+
+
+def inspect(state, field):
+    return on_node("crictl", "inspect", "-o", "go-template", "--template", "{{" + field + "}}",
+                   state["containerID"].removeprefix("containerd://"))[0]
+
+
+def kill(app, together=False):
+    """Send SIGKILL to each engine, on the kind node. Its clock gives all times.
 
     The gateway sees a restarted engine after at most 6 s: 5 s DNS lifetime and 1 s poll.
     """
-    node = ["docker", "exec", CONTEXT.removeprefix("kind-") + "-control-plane"]
-    for name, pod in pods(app).items():
-        container = pod["status"]["containerStatuses"][0]["containerID"].removeprefix("containerd://")
-        pid = subprocess.check_output([*node, "crictl", "inspect", "-o", "go-template", "--template",
-                                       "{{.info.pid}}", container], text=True).strip()
-        yield "SIGKILL"
-        subprocess.run([*node, "kill", "-9", str(int(pid))], check=True)
-        while True:
-            state = pods(app)[name]["status"]["containerStatuses"][0]
-            if state["ready"] and state["restartCount"]:
-                break
+    names = list(pods(app))
+    for victims in [names] if together else [[name] for name in names]:
+        def states():
+            return [pod["status"]["containerStatuses"][0] for name, pod in pods(app).items() if name in victims]
+
+        pids = [str(int(inspect(state, ".info.pid"))) for state in states()]
+        before, after = on_node("sh", "-ec", 'date +%s.%N; kill -9 "$@"; date +%s.%N', "-", *pids)
+        yield dict(event="SIGKILL", pods=victims, before=float(before), after=float(after))
+        while not all(state["ready"] and state["restartCount"] for state in states()):
             time.sleep(0.2)
-        yield "ready"
-        time.sleep(pause)
+        started = [datetime.fromisoformat(inspect(state, ".status.startedAt")) for state in states()]
+        yield dict(event="ready", started=[t.timestamp() for t in started])
+        if not together:
+            time.sleep(7)
 
 
 def double_kill(app):
-    """The second engine dies before the gateway has seen the first one again."""
-    return kill(app, pause=0)
+    """Kill both engines with one command, so the gateway cannot see the first one again."""
+    return kill(app, together=True)
 
 
 def under_load(action, app, mode):
@@ -99,7 +110,7 @@ def under_load(action, app, mode):
         if word != "ready":
             raise RuntimeError("client did not start")
         origin = time.monotonic() - float(elapsed)
-        events = [[round(time.monotonic() - origin, 2), event] for event in action(app)]
+        events = [dict(at=round(time.monotonic() - origin, 3), **event) for event in action(app)]
         output, _ = client.communicate("complete\n", timeout=60)
         if client.returncode:
             raise RuntimeError("load client failed")
@@ -107,15 +118,23 @@ def under_load(action, app, mode):
 
 
 def check(row):
-    """Refuse a run with a hole in the load. See client.py for the fields of a request."""
+    """Refuse a run with a hole in the load, or with another interruption than its name says.
+    See client.py for the fields of a request."""
     starts = [request[:2] for request in row["requests"]]
     if [planned for planned, _ in starts] != [i * 10**9 // RATE for i in range(len(starts))]:
         raise ValueError("a planned request is missing")
     late = max(start - planned for planned, start in starts)
     if late > 0.25e9:
         raise ValueError(f"a request started {late / 1e6:.0f} ms late")
-    if starts[-1][0] < row["events"][-1][0] * 1e9:
+    if starts[-1][0] < row["events"][-1]["at"] * 1e9:
         raise ValueError("the load ended too early")
+    if row["action"] == "double_kill":
+        kills = [e for e in row["events"] if e["event"] == "SIGKILL"]
+        first, last = min(e["before"] for e in kills), max(e["after"] for e in kills)
+        if len({name for e in kills for name in e["pods"]}) != 2 or last - first > 2:
+            raise ValueError(f"not two engines killed within 2 s, but {kills}")
+        if min(t for e in row["events"] for t in e.get("started", ())) <= last:
+            raise ValueError("the gateway can know the first engine again")
 
 
 def configure(mode, pre_stop):
