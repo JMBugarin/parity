@@ -21,8 +21,13 @@ Against [vLLM v0.34.0 on a CPU](docs/evidence/M1/VERIFICATION.md), the gateway g
 same text, token IDs and usage as vLLM's own endpoint in all 730 streams. That test cuts
 the connection after every event of an answer.
 
+On a [local Kubernetes cluster](docs/e4.md) with 16 new streams per second and a 10 s
+`preStop`, rolling restarts and evictions lost no stream. A SIGKILL of each engine lost
+none of 1,250 streams, and 74 of them continued on the other engine. A gateway that only
+forwards broke 77 of 1,252 streams under the same kills.
+
 In [480 simulated failovers](docs/e2.md), the median client gap at 8,192 tokens fell from
-418–422 ms to 9–11 ms when the replacement had cached the original prompt. The timing
+418–420 ms to 8–9 ms when the replacement had cached the original prompt. The timing
 model charges 50 µs per uncached token.
 
 ## What a failover looks like
