@@ -336,6 +336,8 @@ def interrupt(invariant, boundary):
                             os.killpg((a if victim == "a" else b).pid, signal.SIGKILL)
                 else:
                     raise RuntimeError("incomplete stream")
+            if victim is None:
+                raise RuntimeError("stream skipped the requested kill boundary")
             first, second = usage["parity"]["attempts"]
             killed = (a if victim == "a" else b).wait(timeout=10)
             if (
@@ -344,6 +346,7 @@ def interrupt(invariant, boundary):
                 or second["replica"] == victim
                 or usage["parity"]["failovers"] != 1
                 or second["start_at"] != boundary
+                or usage["completion_tokens"] != 320
                 or len(ids) != 320
                 or gap is None
             ):
@@ -356,7 +359,11 @@ def interrupt(invariant, boundary):
                 client_gap_ms=gap,
                 killed=killed,
                 prefix_matches=ids[:boundary] == reference[:boundary],
-                first_delta=difference(reference[boundary:], ids[boundary:]),
+                first_delta=(
+                    difference(reference[boundary:], ids[boundary:])
+                    if ids[:boundary] == reference[:boundary]
+                    else None
+                ),
             )
         finally:
             gw.terminate()
