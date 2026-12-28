@@ -24,7 +24,7 @@ Code: `internal/gateway` (HTTP), `internal/splice` (per-request state), `interna
 ## Request lifecycle
 
 1. **Validate.** A body that is not a JSON object, `n > 1`, beam search and logprobs are rejected with 400. A body over 8 MiB gets 413, and one that does not arrive in time gets 408.
-2. **Render once.** The client body goes to `POST /v1/chat/completions/render` on any replica, with `stream: false`. The result has the prompt token IDs and the resolved `sampling_params` (`max_tokens`, `stop`, temperature, seed). A failed render is retried on another replica; a 4xx is returned to the client.
+2. **Render once.** The client body goes to `POST /v1/chat/completions/render` on any replica, with `stream: false`. The result has the prompt token IDs and the resolved `sampling_params` (`max_tokens`, `stop`, temperature, seed). A failed render is retried on another replica; a 4xx is returned to the client. llm-d's simulator returns only the token IDs. The gateway then takes the sampling parameters from the request, and answers 400 if the request has a field that it cannot carry over.
 3. **Attempts.** Each attempt is one `POST /inference/v1/generate` with `stream: true`, `output_mode: "text"`, `stream_options.include_usage`, and:
    - `token_ids` = prompt ++ committed tokens;
    - `max_tokens` = original − committed, `min_tokens` reduced the same way;

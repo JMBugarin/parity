@@ -185,26 +185,9 @@ func (c *Client) Render(ctx context.Context, base string, chatBody []byte, hdr h
 	if err != nil {
 		return nil, &Error{Kind: KindDecode, Err: err}
 	}
-	// llm-d's simulated tokenizer returns only token_ids. Preserve explicit
-	// client settings in this case, without replacing vLLM's resolved values.
-	if _, resolved := r.Raw["sampling_params"]; !resolved {
-		var chat map[string]json.RawMessage
-		if err := json.Unmarshal(chatBody, &chat); err != nil {
-			return nil, &Error{Kind: KindDecode, Err: err}
-		}
-		for _, k := range []string{"temperature", "top_p", "seed", "ignore_eos", "max_tokens", "min_tokens", "stop", "stop_token_ids", "include_stop_str_in_output"} {
-			if v, ok := chat[k]; ok {
-				r.Sampling[k] = v
-			}
-		}
-		if v, ok := chat["max_completion_tokens"]; ok && string(v) != "null" {
-			r.Sampling["max_tokens"] = v
-		}
-		if r.Model == "" && len(chat["model"]) > 0 {
-			if err := json.Unmarshal(chat["model"], &r.Model); err != nil {
-				return nil, &Error{Kind: KindDecode, Err: err}
-			}
-			r.Raw["model"] = chat["model"]
+	if sp := r.Raw["sampling_params"]; len(sp) == 0 || string(sp) == "null" {
+		if err := r.carryOver(chatBody); err != nil {
+			return nil, &Error{Kind: KindStatus, Status: http.StatusBadRequest, Msg: err.Error()}
 		}
 	}
 	return r, nil

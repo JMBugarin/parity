@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -262,6 +263,42 @@ func TestRenderTokenOnlyAndResolved(t *testing.T) {
 		ignore, _ := got.Bool("ignore_eos")
 		if ignore != (tc.model == "parity") || got.Sampling["messages"] != nil {
 			t.Fatalf("sampling: %v", got.Sampling)
+		}
+	}
+}
+
+func TestRenderCarriesOverSampling(t *testing.T) {
+	const sampling = `"temperature":0.5,"top_p":0.9,"top_k":7,"min_p":0.1,"seed":3,"frequency_penalty":0.1,` +
+		`"presence_penalty":0.2,"repetition_penalty":1.1,"logit_bias":{"5":-1},"skip_special_tokens":false,"stop":["a","b"]`
+	for _, tc := range []struct {
+		reply, body string
+		want        string // All sampling parameters, or a part of the error.
+	}{
+		{`{"token_ids":[1]}`, `{"messages":[],"stream":false,"n":1,` + sampling + `}`, `{` + sampling + `}`},
+		{`{"token_ids":[1],"sampling_params":null}`, `{"seed":3,"max_tokens":9}`, `{"seed":3,"max_tokens":9}`},
+		{`{"token_ids":[1],"sampling_params":{"seed":4}}`, `{"seed":3,"max_tokens":0,"response_format":{}}`, `{"seed":4}`},
+		{`{"token_ids":[1]}`, `{"seed":null,"max_tokens":9,"max_completion_tokens":null,"response_format":null}`, `{"max_tokens":9}`},
+		{`{"token_ids":[1]}`, `{"response_format":{"type":"json_object"}}`, `"response_format" would get lost`},
+		{`{"token_ids":[1]}`, `{"max_tokens":0}`, "at least 1"},
+		{`{"token_ids":[1]}`, `{"max_completion_tokens":0,"max_tokens":9}`, "at least 1"},
+		{`{"token_ids":[1]}`, `{"max_tokens":"24"}`, "max_tokens of type int"},
+		{`{"token_ids":[1]}`, `{"min_tokens":-1}`, "at least 0"},
+		{`{"token_ids":[1]}`, `{"include_stop_str_in_output":1}`, "of type bool"},
+		{`{"token_ids":[1]}`, `{"stop":[1]}`, "stop must be"},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, tc.reply) }))
+		got, err := New(Options{}).Render(context.Background(), srv.URL, []byte(tc.body), nil)
+		srv.Close()
+		if err != nil {
+			var ue *Error
+			if !errors.As(err, &ue) || ue.Status != http.StatusBadRequest || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("%s: got error %v, want 400 with %q", tc.body, err, tc.want)
+			}
+			continue
+		}
+		var want map[string]json.RawMessage
+		if json.Unmarshal([]byte(tc.want), &want) != nil || !maps.EqualFunc(got.Sampling, want, func(a, b json.RawMessage) bool { return string(a) == string(b) }) {
+			t.Errorf("%s: got %s, want %s", tc.body, got.Sampling, tc.want)
 		}
 	}
 }

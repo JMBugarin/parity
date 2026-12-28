@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 )
 
@@ -40,6 +42,76 @@ func ParseRendered(b []byte) (*Rendered, error) {
 		_ = json.Unmarshal(m, &r.Model)
 	}
 	return r, nil
+}
+
+// carryOver takes the sampling parameters from the chat request, for an engine
+// that renders only token IDs, such as llm-d's simulator. A field that would
+// get lost is an error.
+func (r *Rendered) carryOver(chatBody []byte) error {
+	var chat map[string]json.RawMessage
+	if err := json.Unmarshal(chatBody, &chat); err != nil {
+		return err
+	}
+	if v := chat["max_completion_tokens"]; len(v) > 0 && string(v) != "null" {
+		chat["max_tokens"] = v
+	}
+	delete(chat, "max_completion_tokens")
+	for _, k := range slices.Sorted(maps.Keys(chat)) {
+		if string(chat[k]) == "null" {
+			continue
+		}
+		switch k {
+		case "temperature", "top_p", "top_k", "min_p", "seed",
+			"frequency_penalty", "presence_penalty", "repetition_penalty", "repetition_detection",
+			"logit_bias", "allowed_token_ids", "bad_words",
+			"max_tokens", "min_tokens", "ignore_eos",
+			"stop", "stop_token_ids", "include_stop_str_in_output",
+			"skip_special_tokens", "spaces_between_special_tokens":
+			r.Sampling[k] = chat[k]
+		case "messages", "documents", "chat_template", "chat_template_kwargs",
+			"add_generation_prompt", "continue_final_message", "add_special_tokens":
+			// In the rendered prompt.
+		case "model":
+			if r.Model == "" {
+				if err := json.Unmarshal(chat[k], &r.Model); err != nil {
+					return err
+				}
+				r.Raw[k] = chat[k]
+			}
+		case "stream", "user", "n", "logprobs", "use_beam_search":
+			// The gateway accepts only the defaults of the last three.
+		default:
+			return fmt.Errorf("the replica renders no sampling_params, so %q would get lost", k)
+		}
+	}
+	return r.checkRead()
+}
+
+// checkRead checks the parameters that the gateway reads itself.
+func (r *Rendered) checkRead() error {
+	b, err := json.Marshal(r.Sampling)
+	if err != nil {
+		return err
+	}
+	v := struct {
+		MaxTokens   int  `json:"max_tokens"`
+		MinTokens   int  `json:"min_tokens"`
+		IncludeStop bool `json:"include_stop_str_in_output"`
+	}{MaxTokens: 1}
+	if err := json.Unmarshal(b, &v); err != nil {
+		return err
+	}
+	if v.MaxTokens < 1 || v.MinTokens < 0 {
+		return errors.New("max_tokens must be at least 1 and min_tokens at least 0")
+	}
+	if stop, ok := r.Sampling["stop"]; ok {
+		var one string
+		var many []string
+		if json.Unmarshal(stop, &one) != nil && json.Unmarshal(stop, &many) != nil {
+			return errors.New("stop must be a string or a list of strings")
+		}
+	}
+	return nil
 }
 
 // Int reads an integer sampling parameter.
