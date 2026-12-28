@@ -1,0 +1,599 @@
+package gateway
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math/rand/v2"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/JMBugarin/parity/internal/balance"
+	"github.com/JMBugarin/parity/internal/checker"
+	"github.com/JMBugarin/parity/internal/detsim"
+	"github.com/JMBugarin/parity/internal/obs"
+	"github.com/JMBugarin/parity/internal/splice"
+	"github.com/JMBugarin/parity/internal/upstream"
+)
+
+const (
+	chatPath   = "/v1/chat/completions"
+	streamBody = `{"stream":true,"return_token_ids":true,"stream_options":{"include_usage":true}}`
+)
+
+// replica is an engine whose answers a test writes itself.
+type replica struct {
+	rendered   string
+	generate   http.HandlerFunc
+	detokenize func(ids []int) string
+}
+
+func (e replica) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	switch r.URL.Path {
+	case chatPath + "/render":
+		_, _ = io.WriteString(w, e.rendered)
+	case "/detokenize":
+		if e.detokenize == nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		var in struct{ Tokens []int }
+		_ = json.Unmarshal(body, &in)
+		_ = json.NewEncoder(w).Encode(map[string]string{"prompt": e.detokenize(in.Tokens)})
+	case "/inference/v1/abort_requests":
+	default:
+		e.generate(w, r)
+	}
+}
+
+func upTo(n int) string {
+	return fmt.Sprintf(`{"token_ids":[1],"sampling_params":{"max_tokens":%d}}`, n)
+}
+
+func serve(t *testing.T, cfg Config, sc splice.Config, e replica) *Gateway {
+	t.Helper()
+	srv := httptest.NewServer(e)
+	pool := balance.NewPool(balance.Options{})
+	pool.Update([]balance.Endpoint{{Name: "a", URL: srv.URL, Ready: true}})
+	up := upstream.New(upstream.Options{})
+	m := obs.NewMetrics()
+	engine := splice.NewEngine(sc, up, pool, m, nil)
+	t.Cleanup(func() { engine.Wait(); srv.Close() })
+	return New(cfg, engine, pool, up, m, nil, nil)
+}
+
+func ask(g *Gateway, headers ...string) *checker.Transcript {
+	r := httptest.NewRequest(http.MethodPost, chatPath, strings.NewReader(streamBody))
+	for i := 0; i+1 < len(headers); i += 2 {
+		r.Header.Set(headers[i], headers[i+1])
+	}
+	w := httptest.NewRecorder()
+	g.ServeHTTP(w, r)
+	return checker.Read(w.Result(), time.Now())
+}
+
+func sendChunk(w http.ResponseWriter, ids []int, text, finish string) {
+	b, _ := json.Marshal(map[string]any{"token_ids": ids, "text": text, "finish_reason": finish})
+	_, _ = fmt.Fprintf(w, "data: {\"choices\":[%s]}\n\n", b)
+	_ = http.NewResponseController(w).Flush()
+}
+
+func firstAttempt(r *http.Request) bool { return r.Header.Get("X-Parity-Attempt") == "1" }
+
+// TestRecordedPartialCharacter replays what vLLM v0.34.0 sent for a fox emoji
+// made of three tokens. A resume prompt that ends inside it makes vLLM send the
+// whole prompt as text.
+func TestRecordedPartialCharacter(t *testing.T) {
+	read := func(name string) string {
+		b, err := os.ReadFile("../../docs/evidence/M0/raw/utf8-" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	request := read("request.json")
+	var prompt struct {
+		TokenIDs []int `json:"token_ids"`
+	}
+	if err := json.Unmarshal([]byte(request), &prompt); err != nil {
+		t.Fatal(err)
+	}
+	events := strings.SplitAfter(read("uninterrupted.sse"), "\n\n")
+	var ids []int
+	var pieces []string
+	for _, ev := range events {
+		var c upstream.Chunk
+		data, ok := strings.CutPrefix(strings.TrimSpace(ev), "data: ")
+		if !ok || json.Unmarshal([]byte(data), &c) != nil || len(c.Choices) == 0 {
+			continue
+		}
+		ids = append(ids, c.Choices[0].TokenIDs...)
+		pieces = append(pieces, *c.Choices[0].Text)
+	}
+	if len(ids) != len(pieces) || !slices.Equal(ids[10:14], []int{223, 11162, 99, 232}) {
+		t.Fatalf("recording changed: %d ids, %d pieces", len(ids), len(pieces))
+	}
+	decode := func(tokens []int) string {
+		n := len(tokens) - 4
+		text := "tail" + strings.Join(pieces[:max(n, 0)], "")
+		if n == 12 || n == 13 {
+			text += "\uFFFD"
+		}
+		return text
+	}
+	for _, cut := range []int{11, 12, 13} {
+		for _, grouped := range []bool{false, true} {
+			for _, decodes := range []bool{true, false} {
+				t.Run(fmt.Sprintf("cut=%d grouped=%v decodes=%v", cut, grouped, decodes), func(t *testing.T) {
+					e := replica{rendered: request, generate: func(w http.ResponseWriter, r *http.Request) {
+						if firstAttempt(r) {
+							if grouped {
+								_, _ = io.WriteString(w, strings.Join(events[:10], ""))
+								sendChunk(w, ids[10:cut], pieces[10], "")
+							} else {
+								_, _ = io.WriteString(w, strings.Join(events[:cut], ""))
+							}
+							sendChunk(w, nil, "", "abort")
+							return
+						}
+						var in struct {
+							TokenIDs []int `json:"token_ids"`
+						}
+						_ = json.NewDecoder(r.Body).Decode(&in)
+						_, _ = io.WriteString(w, read(fmt.Sprintf("resume-k%d.sse", len(in.TokenIDs)-len(prompt.TokenIDs))))
+					}}
+					if decodes {
+						e.detokenize = decode
+					}
+					got := ask(serve(t, Config{}, splice.Config{MaxSplices: 1, VerifySplice: true}, e))
+					if strings.Contains(got.Text, "Reply with only") {
+						t.Fatalf("the prompt reached the client: %q", got.Text)
+					}
+					if !decodes {
+						if got.Error == "" || got.Finish != "" || got.Text != strings.Join(pieces[:11], "") {
+							t.Fatalf("want an error after the first 11 tokens, got %q finish %q error %q", got.Text, got.Finish, got.Error)
+						}
+						return
+					}
+					want := &checker.Expected{Text: strings.Join(pieces, ""), IDs: ids, Finish: "stop"}
+					if vs := checker.Check(got, want, "", true); len(vs) > 0 {
+						t.Fatal(vs)
+					}
+				})
+			}
+		}
+	}
+}
+
+// slowDetokenizer is detokenize_incrementally of vLLM v0.34.0. It compares
+// lengths, so it drops the end of a character that began in the prompt.
+func slowDetokenizer(v *detsim.Vocab, prompt []int) func(int) string {
+	tokens := slices.Clone(prompt[max(0, len(prompt)-7):])
+	read := len(tokens)
+	prefix := max(read-5, 0)
+	return func(id int) string {
+		tokens = append(tokens, id)
+		before, now := []rune(v.Decode(tokens[prefix:read], true)), []rune(v.Decode(tokens[prefix:], true))
+		if len(now) <= len(before) || now[len(now)-1] == utf8.RuneError {
+			return ""
+		}
+		prefix, read = read, len(tokens)
+		return string(now[len(before):])
+	}
+}
+
+type inMemory struct{ http.Handler }
+
+func (h inMemory) RoundTrip(r *http.Request) (*http.Response, error) {
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	return w.Result(), nil
+}
+
+// TestResumeInsideCharacters stops random answers twice, after random tokens
+// and in chunks of random size. The tokens are random pieces of the text, so
+// most of them hold parts of characters. The client must get what an
+// uninterrupted replica sends. A late replica sends text some chunks after its
+// tokens.
+func TestResumeInsideCharacters(t *testing.T) {
+	alphabets := [][]string{{"🦊"}, {"🦊", "🦊", "a"}, {"é", "日", " 🦊", "a", "\n"}}
+	fast := func(v *detsim.Vocab, p []int) func(int) string { return detsim.NewDecodeStream(v, p, true, false).Step }
+	fixed := func(v *detsim.Vocab, p []int) func(int) string { return detsim.NewDecodeStream(v, p, true, true).Step }
+	for name, start := range map[string]func(*detsim.Vocab, []int) func(int) string{
+		"fast": fast, "fixed": fixed, "slow": slowDetokenizer,
+		"late fast": fast, "late fixed": fixed, "late slow": slowDetokenizer,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			v := detsim.NewVocab()
+			var prompt, ids, chunk, cuts []int
+			var finish string
+			var delay int
+			send := func(w http.ResponseWriter, r *http.Request) {
+				var in struct {
+					TokenIDs []int `json:"token_ids"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&in)
+				at, attempt := len(in.TokenIDs)-len(prompt), int(r.Header.Get("X-Parity-Attempt")[0]-'1')
+				stop, step := len(ids), start(v, in.TokenIDs)
+				if attempt < len(cuts) {
+					stop = min(at+cuts[attempt], len(ids)-1)
+				}
+				held := make([]string, delay)
+				for i := 0; at < stop; i++ {
+					end := min(at+chunk[i%len(chunk)], stop)
+					text := ""
+					for k := at; k < end; k++ {
+						if k < len(ids)-1 || finish != "stop" {
+							text += step(ids[k])
+						}
+					}
+					held = append(held, text)
+					if end == len(ids) {
+						sendChunk(w, ids[at:end], strings.Join(held, ""), finish)
+						return
+					}
+					sendChunk(w, ids[at:end], held[0], "")
+					held, at = held[1:], end
+				}
+				if cuts[0]%2 == 0 {
+					sendChunk(w, nil, "", "abort")
+				}
+			}
+			pool := balance.NewPool(balance.Options{})
+			pool.Update([]balance.Endpoint{{Name: "a", URL: "http://a", Ready: true}})
+			var request string
+			up := upstream.New(upstream.Options{Transport: inMemory{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				replica{rendered: request, generate: send, detokenize: func(ids []int) string { return v.Decode(ids, false) }}.ServeHTTP(w, r)
+			})}})
+			engine := splice.NewEngine(splice.Config{MaxSplices: 2, MaxRetries: 2, VerifySplice: true}, up, pool, nil, nil)
+			g := New(Config{}, engine, pool, up, obs.NewMetrics(), nil, nil)
+
+			rnd := rand.New(rand.NewPCG(7, 9))
+			known := v.Size()
+			text := func(alphabet []string, n int) (ids []int) {
+				var b []byte
+				for range n {
+					b = append(b, alphabet[rnd.IntN(len(alphabet))]...)
+				}
+				for len(b) > 0 {
+					n := min(len(b), 1+rnd.IntN(5))
+					ids = append(ids, v.Size())
+					v.Tokens = append(v.Tokens, detsim.Token{Bytes: b[:n]})
+					b = b[n:]
+				}
+				return ids
+			}
+			for i := range 900 {
+				v.Tokens = v.Tokens[:known]
+				alphabet := alphabets[i%len(alphabets)]
+				prompt, ids, finish = text(alphabet, 1+rnd.IntN(6)), text(alphabet, 6+rnd.IntN(12)), "stop"
+				switch rnd.IntN(3) {
+				case 0:
+					ids, finish = ids[:max(2, len(ids)-rnd.IntN(3))], "length"
+				case 1:
+					ids = append(ids, detsim.TokIMEnd)
+				case 2: // The last token is an ordinary one from stop_token_ids.
+				}
+				if strings.HasPrefix(name, "late") {
+					delay = 1 + rnd.IntN(3)
+				}
+				chunk = []int{1 + rnd.IntN(4), 1 + rnd.IntN(4), 1 + rnd.IntN(4)}
+				cuts = []int{1 + rnd.IntN(len(ids)), 1 + rnd.IntN(len(ids))}
+				b, _ := json.Marshal(map[string]any{"token_ids": prompt, "sampling_params": map[string]int{"max_tokens": len(ids)}})
+				request = string(b)
+
+				want := &checker.Expected{IDs: ids, Finish: finish}
+				step := start(v, prompt)
+				for k, id := range ids {
+					if k < len(ids)-1 || finish != "stop" {
+						want.Text += step(id)
+					}
+				}
+				got := ask(g)
+				engine.Wait()
+				if vs := checker.Check(got, want, "", true); len(vs) > 0 {
+					t.Fatalf("answer %d, %d-token chunks, stopped after %d: %v", i, chunk, cuts, vs)
+				}
+			}
+		})
+	}
+}
+
+// Streamed text leaves out special tokens, but /detokenize names them.
+func TestSpecialTokenNearACut(t *testing.T) {
+	for _, c := range []struct {
+		name, prompt, all string // the decoded text at the resume and at the end
+		text              string // the replica's, without the prompt
+		ok                bool
+	}{
+		{"special after", "Pb\uFFFD", "Pb🦊<x>c", "b🦊c", true},
+		{"plain text after", "Pb\uFFFD", "Pb🦊<x>c", "b🦊<x>c", true},
+		{"special before", "P<x>b\uFFFD", "P<x>b🦊c", "b🦊c", true},
+		{"cannot tell", "Pb\uFFFD\uFFFD\uFFFD\uFFFD", "Pb🦊<x>", "", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			got := ask(serve(t, Config{}, splice.Config{MaxSplices: 1, VerifySplice: true}, replica{
+				rendered: upTo(5),
+				generate: func(w http.ResponseWriter, r *http.Request) {
+					if firstAttempt(r) {
+						sendChunk(w, []int{2, 3}, "b", "")
+						return
+					}
+					text := ""
+					if c.ok {
+						text = "P" + c.text
+					}
+					sendChunk(w, []int{4, 5, 6}, text, "length")
+				},
+				detokenize: func(ids []int) string { return map[int]string{1: "P", 3: c.prompt, 6: c.all}[len(ids)] },
+			}))
+			if !c.ok {
+				if got.Error == "" || got.Text != "b" {
+					t.Fatalf("error %q, text %q", got.Error, got.Text)
+				}
+				return
+			}
+			if vs := checker.Check(got, &checker.Expected{Text: c.text, IDs: []int{2, 3, 4, 5, 6}, Finish: "length"}, "", true); len(vs) > 0 {
+				t.Fatal(vs)
+			}
+		})
+	}
+}
+
+// The gateway asks for decodes only until the replica's place is clear, and
+// gives up on a model that writes bytes which never end a character.
+func TestRepairAsksForFewDecodes(t *testing.T) {
+	for _, c := range []struct {
+		name, text, decoded string
+		most                int32
+		ok                  bool
+	}{
+		{"whole characters", "x", "Pb🦊", 5, true},
+		{"endless character", "", "Pb\uFFFD", 40, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var calls atomic.Int32
+			got := ask(serve(t, Config{}, splice.Config{MaxSplices: 1, VerifySplice: true}, replica{
+				rendered: upTo(202),
+				generate: func(w http.ResponseWriter, r *http.Request) {
+					if firstAttempt(r) {
+						sendChunk(w, []int{2, 3}, "b", "")
+						return
+					}
+					text := strings.TrimPrefix(c.decoded, "Pb\uFFFD")
+					for i := 4; i < 203; i++ {
+						sendChunk(w, []int{i}, text, "")
+						text = c.text
+					}
+					sendChunk(w, []int{203}, text, "length")
+				},
+				detokenize: func(ids []int) string {
+					calls.Add(1)
+					switch len(ids) {
+					case 1:
+						return "P"
+					case 3:
+						return "Pb\uFFFD"
+					}
+					return c.decoded
+				},
+			}))
+			if (got.Error == "") != c.ok || !strings.HasPrefix(got.Text, "b") || calls.Load() > c.most {
+				t.Fatalf("error %q, text %q, %d calls", got.Error, got.Text, calls.Load())
+			}
+		})
+	}
+}
+
+func TestSpecialTokenIsNotHeldText(t *testing.T) {
+	got := ask(serve(t, Config{}, splice.Config{MaxSplices: 1, VerifySplice: true}, replica{
+		rendered: upTo(4),
+		generate: func(w http.ResponseWriter, r *http.Request) {
+			if firstAttempt(r) {
+				sendChunk(w, []int{2, 3}, "a", "")
+				return
+			}
+			sendChunk(w, []int{4, 5}, "b", "stop")
+		},
+		detokenize: func(ids []int) string {
+			if len(ids) > 1 {
+				return "Pa<|x|>"
+			}
+			return "P"
+		},
+	}))
+	if vs := checker.Check(got, &checker.Expected{Text: "ab", IDs: []int{2, 3, 4, 5}, Finish: "stop"}, "", true); len(vs) > 0 {
+		t.Fatal(vs)
+	}
+}
+
+func TestHeldTextComesBeforeTheFinish(t *testing.T) {
+	got := ask(serve(t, Config{}, splice.Config{MaxSplices: 1, VerifySplice: true}, replica{
+		rendered: upTo(3),
+		generate: func(w http.ResponseWriter, r *http.Request) {
+			if firstAttempt(r) {
+				sendChunk(w, []int{2, 3}, "a", "")
+				return
+			}
+			sendChunk(w, nil, "", "stop")
+		},
+		detokenize: func(ids []int) string {
+			if len(ids) > 1 {
+				return "Pab"
+			}
+			return "P"
+		},
+	}))
+	if vs := checker.Check(got, &checker.Expected{Text: "ab", IDs: []int{2, 3}, Finish: "stop"}, "", true); len(vs) > 0 {
+		t.Fatal(vs)
+	}
+}
+
+// The count of min_tokens goes on after a splice.
+func TestStopStringsCountAfterMinTokens(t *testing.T) {
+	got := ask(serve(t, Config{}, splice.Config{MaxSplices: 1}, replica{
+		rendered: `{"token_ids":[1],"sampling_params":{"max_tokens":9,"min_tokens":3,"stop":["c","d"]}}`,
+		generate: func(w http.ResponseWriter, r *http.Request) {
+			if firstAttempt(r) {
+				sendChunk(w, []int{2}, "a", "")
+				return
+			}
+			for i, text := range []string{"b", "c", "d", "x"} {
+				sendChunk(w, []int{3 + i}, text, "")
+			}
+		},
+	}))
+	if vs := checker.Check(got, &checker.Expected{Text: "abc", IDs: []int{2, 3, 4, 5}, Finish: "stop"}, "", true); len(vs) > 0 || got.StopReason != "d" {
+		t.Fatal(vs, got.StopReason)
+	}
+}
+
+// With include_stop_str_in_output, vLLM also sends the text of a stop token.
+func TestStopTokenWithText(t *testing.T) {
+	got := ask(serve(t, Config{}, splice.Config{MaxSplices: 1, VerifySplice: true}, replica{
+		rendered: `{"token_ids":[1],"sampling_params":{"max_tokens":9,"stop_token_ids":[5],"include_stop_str_in_output":true}}`,
+		generate: func(w http.ResponseWriter, r *http.Request) {
+			if firstAttempt(r) {
+				sendChunk(w, []int{2, 3}, "b", "")
+				return
+			}
+			var in struct {
+				SamplingParams struct {
+					Include bool `json:"include_stop_str_in_output"`
+				} `json:"sampling_params"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			text := "Pb🦊"
+			if in.SamplingParams.Include {
+				text += "."
+			}
+			sendChunk(w, []int{4, 5}, text, "stop")
+		},
+		detokenize: func(ids []int) string {
+			return map[int]string{1: "P", 3: "Pb\uFFFD", 4: "Pb🦊", 5: "Pb🦊."}[len(ids)]
+		},
+	}))
+	if vs := checker.Check(got, &checker.Expected{Text: "b🦊.", IDs: []int{2, 3, 4, 5}, Finish: "stop"}, "", true); len(vs) > 0 {
+		t.Fatal(vs)
+	}
+}
+
+// The last token of such an answer has text, unlike a stop token.
+func TestRepetitionEndsTheAnswer(t *testing.T) {
+	got := ask(serve(t, Config{}, splice.Config{MaxSplices: 1, VerifySplice: true}, replica{
+		rendered: upTo(9),
+		generate: func(w http.ResponseWriter, r *http.Request) {
+			if firstAttempt(r) {
+				sendChunk(w, []int{2, 3}, "b", "")
+				return
+			}
+			sendChunk(w, []int{4}, "Pb🦊", "repetition")
+		},
+		detokenize: func(ids []int) string { return map[int]string{1: "P", 3: "Pb\uFFFD", 4: "Pb🦊"}[len(ids)] },
+	}))
+	if vs := checker.Check(got, &checker.Expected{Text: "b🦊", IDs: []int{2, 3, 4}, Finish: "repetition"}, "", true); len(vs) > 0 {
+		t.Fatal(vs)
+	}
+}
+
+func TestNoInventedFinish(t *testing.T) {
+	for name, gen := range map[string]func(http.ResponseWriter){
+		"error at the limit":  func(w http.ResponseWriter) { sendChunk(w, []int{2}, "a", "error") },
+		"end at the limit":    func(w http.ResponseWriter) { sendChunk(w, []int{2}, "a", "") },
+		"more than the limit": func(w http.ResponseWriter) { sendChunk(w, []int{2, 3}, "ab", "length") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := ask(serve(t, Config{}, splice.Config{MaxSplices: 2, MaxRetries: 2}, replica{
+				rendered: upTo(1), generate: func(w http.ResponseWriter, _ *http.Request) { gen(w) },
+			}))
+			if got.Finish != "" || got.Error == "" || len(got.IDs) > 1 {
+				t.Fatalf("finish %q error %q ids %v", got.Finish, got.Error, got.IDs)
+			}
+		})
+	}
+}
+
+func TestZeroBudgetsAllowNoSecondCall(t *testing.T) {
+	for _, afterOutput := range []bool{false, true} {
+		var calls atomic.Int32
+		got := ask(serve(t, Config{}, splice.Config{}, replica{rendered: upTo(5), generate: func(w http.ResponseWriter, _ *http.Request) {
+			calls.Add(1)
+			if !afterOutput {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			sendChunk(w, []int{2}, "a", "")
+		}}))
+		if n := calls.Load(); n != 1 || got.Error == "" {
+			t.Errorf("after output %v: %d calls, error %q", afterOutput, n, got.Error)
+		}
+	}
+}
+
+// A new engine request starts the grammar again, which would put a second
+// document after the first part.
+func TestStructuredOutputIsNotSpliced(t *testing.T) {
+	for _, c := range []struct {
+		name, first, finish string // the first replica's answer
+		drain               bool
+		text                string // the client's
+		calls               int32
+	}{
+		{"fails before output", "", "error", false, "{}", 2},
+		{"fails after output", "{", "error", false, "{", 1},
+		{"drains after output", "{", "", true, "{}", 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var calls atomic.Int32
+			var g *Gateway
+			g = serve(t, Config{}, splice.Config{MaxSplices: 2, MaxRetries: 2, DrainGrace: 10 * time.Millisecond}, replica{
+				rendered: `{"token_ids":[1],"sampling_params":{"max_tokens":9,"structured_outputs":{"json_object":true}}}`,
+				generate: func(w http.ResponseWriter, r *http.Request) {
+					if calls.Add(1) > 1 {
+						sendChunk(w, []int{2, 3}, "{}", "stop")
+						return
+					}
+					sendChunk(w, []int{2}, c.first, c.finish)
+					if c.drain {
+						u := "http://" + r.Host
+						g.pool.Update([]balance.Endpoint{{Name: "a", URL: u, Terminating: true}, {Name: "b", URL: u, Ready: true}})
+						time.Sleep(60 * time.Millisecond)
+						sendChunk(w, []int{3}, "}", "stop")
+					}
+				},
+			})
+			got := ask(g)
+			if got.Text != c.text || calls.Load() != c.calls || (got.Error == "") != (c.text == "{}") {
+				t.Fatalf("text %q, %d calls, error %q", got.Text, calls.Load(), got.Error)
+			}
+		})
+	}
+}
+
+func TestFirstTokenTimeoutCoversHeaders(t *testing.T) {
+	sc := splice.Config{MaxRetries: 1, FirstTokenTimeout: 40 * time.Millisecond}
+	got := ask(serve(t, Config{}, sc, replica{rendered: upTo(1), generate: func(w http.ResponseWriter, r *http.Request) {
+		if firstAttempt(r) {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(5 * time.Second):
+			}
+			return
+		}
+		sendChunk(w, []int{2}, "a", "length")
+	}}))
+	if got.Finish != "length" || len(got.Usage.Parity.Attempts) != 2 || got.Usage.Parity.Attempts[0].End != "stall" {
+		t.Fatalf("finish %q error %q usage %+v", got.Finish, got.Error, got.Usage)
+	}
+}

@@ -97,7 +97,7 @@ func NewMetrics() *Metrics {
 	for _, v := range []string{"text_conflict", "usage_mismatch"} {
 		m.Violations.WithLabelValues(v)
 	}
-	for _, reason := range []string{"reset", "eof", "stall", "drain", "5xx", "error_event", "engine_abort"} {
+	for _, reason := range []string{"connect", "reset", "eof", "stall", "drain", "5xx", "error_event", "engine_abort", "engine_error", "overrun", "verify"} {
 		m.Failovers.WithLabelValues(reason)
 	}
 	return m

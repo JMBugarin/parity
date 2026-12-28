@@ -1,0 +1,256 @@
+package gateway
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/JMBugarin/parity/internal/checker"
+	"github.com/JMBugarin/parity/internal/splice"
+)
+
+func wantCount(t *testing.T, g *Gateway, outcome string, code int) {
+	t.Helper()
+	w := httptest.NewRecorder()
+	g.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	line := fmt.Sprintf("parity_requests_total{code=%q,outcome=%q} 1\n", strconv.Itoa(code), outcome)
+	if !strings.Contains(w.Body.String(), line) {
+		t.Errorf("no metric %s", strings.TrimSpace(line))
+	}
+}
+
+func TestDebugNotes(t *testing.T) {
+	for _, recovers := range []bool{false, true} {
+		got := ask(serve(t, Config{}, splice.Config{MaxRetries: 2}, replica{rendered: upTo(1), generate: func(w http.ResponseWriter, r *http.Request) {
+			if !recovers || r.Header.Get("X-Parity-Attempt") != "3" {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			sendChunk(w, []int{2}, "a", "length")
+		}}), "X-Parity-Debug", "1")
+		if !recovers {
+			if got.Status != http.StatusBadGateway {
+				t.Errorf("a note was sent before the outcome was known: status %d", got.Status)
+			}
+			continue
+		}
+		if len(got.Notes) != 2 || !strings.Contains(got.Notes[0], "attempt=2") || !strings.Contains(got.Notes[1], "attempt=3") {
+			t.Errorf("notes %q", got.Notes)
+		}
+	}
+}
+
+func TestRequestDeadline(t *testing.T) {
+	for _, mode := range []string{"splice", "passthrough"} {
+		for _, afterOutput := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s output=%v", mode, afterOutput), func(t *testing.T) {
+				g := serve(t, Config{Mode: mode, RequestTimeout: 100 * time.Millisecond}, splice.Config{}, replica{
+					rendered: upTo(5),
+					generate: func(w http.ResponseWriter, r *http.Request) {
+						if afterOutput && mode == "splice" {
+							sendChunk(w, []int{2}, "a", "")
+						} else if afterOutput {
+							w.Header().Set("Content-Type", "text/event-stream")
+							_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n")
+							_ = http.NewResponseController(w).Flush()
+						}
+						<-r.Context().Done()
+					},
+				})
+				got := ask(g)
+				wantCount(t, g, "error", http.StatusGatewayTimeout)
+				if !afterOutput {
+					if got.Status != http.StatusGatewayTimeout {
+						t.Fatalf("status %d", got.Status)
+					}
+					return
+				}
+				if got.Text != "a" || got.Error == "" || !got.Done || got.Finish != "" {
+					t.Fatalf("text %q error %q done %v finish %q", got.Text, got.Error, got.Done, got.Finish)
+				}
+			})
+		}
+	}
+}
+
+func TestDeadlineEndsWithItsRequest(t *testing.T) {
+	const budget = 100 * time.Millisecond
+	g := serve(t, Config{RequestTimeout: budget}, splice.Config{}, replica{rendered: upTo(1), generate: func(w http.ResponseWriter, _ *http.Request) {
+		sendChunk(w, []int{2}, "a", "length")
+	}})
+	srv := httptest.NewServer(g)
+	defer srv.Close()
+	var conns atomic.Int32
+	client := &http.Client{Transport: &http.Transport{Dial: func(network, addr string) (net.Conn, error) {
+		conns.Add(1)
+		return net.Dial(network, addr)
+	}}}
+	defer client.CloseIdleConnections()
+	for range 2 {
+		resp, err := client.Post(srv.URL+chatPath, "application/json", strings.NewReader(streamBody))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := checker.Read(resp, time.Now())
+		resp.Body.Close()
+		if got.Finish != "length" || !got.Done {
+			t.Fatalf("status %d finish %q malformed %v", got.Status, got.Finish, got.Malformed)
+		}
+		time.Sleep(budget * 3 / 2)
+	}
+	if n := conns.Load(); n != 1 {
+		t.Fatalf("the second request used a new connection (%d)", n)
+	}
+}
+
+func TestBadBodies(t *testing.T) {
+	g := serve(t, Config{MaxBodyBytes: 64}, splice.Config{}, replica{})
+	for body, code := range map[string]int{
+		"":          http.StatusBadRequest,
+		"null":      http.StatusBadRequest,
+		"[]":        http.StatusBadRequest,
+		`{"n":"x"}`: http.StatusBadRequest,
+		`{"x":"` + strings.Repeat("a", 64) + `"}`: http.StatusRequestEntityTooLarge,
+	} {
+		w := httptest.NewRecorder()
+		g.ServeHTTP(w, httptest.NewRequest(http.MethodPost, chatPath, strings.NewReader(body)))
+		if w.Code != code || !json.Valid(w.Body.Bytes()) {
+			t.Errorf("%.12q: got %d %s", body, w.Code, w.Body)
+		}
+	}
+}
+
+func TestSlowBodyTimesOut(t *testing.T) {
+	g := serve(t, Config{RequestTimeout: 100 * time.Millisecond}, splice.Config{}, replica{})
+	srv := httptest.NewServer(g)
+	defer srv.Close()
+	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	_, _ = fmt.Fprintf(conn, "POST %s HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n{", chatPath)
+	reply := make([]byte, 64)
+	n, err := conn.Read(reply)
+	if !strings.HasPrefix(string(reply[:n]), "HTTP/1.1 408 ") {
+		t.Fatalf("got %q, %v", reply[:n], err)
+	}
+}
+
+type oneConn struct {
+	net.Listener
+	conns chan net.Conn
+}
+
+func (l oneConn) Accept() (net.Conn, error) {
+	if c, ok := <-l.conns; ok {
+		return c, nil
+	}
+	return nil, net.ErrClosed
+}
+
+func TestClientThatNeverReads(t *testing.T) {
+	g := serve(t, Config{RequestTimeout: 100 * time.Millisecond}, splice.Config{}, replica{rendered: upTo(1), generate: func(w http.ResponseWriter, _ *http.Request) {
+		sendChunk(w, []int{2}, strings.Repeat("x", 32<<10), "length")
+	}})
+	server, client := net.Pipe()
+	defer client.Close()
+	conns := make(chan net.Conn, 1)
+	conns <- server
+	close(conns)
+	returned := make(chan struct{})
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(returned)
+		g.ServeHTTP(w, r)
+	})}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	_ = srv.Serve(oneConn{ln, conns})
+	_, _ = fmt.Fprintf(client, "POST %s HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s", chatPath, len(streamBody), streamBody)
+	select {
+	case <-returned:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the handler is still writing")
+	}
+}
+
+func TestRepeatedRequestIDs(t *testing.T) {
+	seen := make(chan string, 2)
+	g := serve(t, Config{}, splice.Config{}, replica{rendered: upTo(1), generate: func(w http.ResponseWriter, r *http.Request) {
+		seen <- r.Header.Get("X-Request-Id")
+		sendChunk(w, []int{2}, "a", "length")
+	}})
+	ask(g, "X-Request-Id", "same")
+	ask(g, "X-Request-Id", "same")
+	a, b := <-seen, <-seen
+	if a == b || !strings.HasPrefix(a, "same-") || !strings.HasPrefix(b, "same-") {
+		t.Fatalf("replica saw %q and %q", a, b)
+	}
+}
+
+func TestModels(t *testing.T) {
+	get := func(g *Gateway) int {
+		w := httptest.NewRecorder()
+		g.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+		return w.Code
+	}
+	slow := func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }
+	cfg := Config{RequestTimeout: 100 * time.Millisecond}
+	if code := get(serve(t, cfg, splice.Config{}, replica{generate: slow})); code != http.StatusGatewayTimeout {
+		t.Errorf("slow replica: %d", code)
+	}
+	if code := get(serve(t, cfg, splice.Config{}, replica{generate: func(http.ResponseWriter, *http.Request) {}})); code != http.StatusOK {
+		t.Errorf("working replica: %d", code)
+	}
+	empty := serve(t, cfg, splice.Config{PickWait: 20 * time.Millisecond}, replica{})
+	empty.pool.Update(nil)
+	if code := get(empty); code != http.StatusServiceUnavailable {
+		t.Errorf("no replica: %d", code)
+	}
+}
+
+func TestPassthroughEndings(t *testing.T) {
+	const (
+		text   = "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n"
+		stop   = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+		abort  = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"abort\"}]}\n\n"
+		failed = "data: {\"error\":{\"message\":\"engine died\"}}\n\n"
+		done   = "data: [DONE]\n\n"
+	)
+	for _, c := range []struct{ name, stream, message string }{
+		{"finished", text + stop + done, ""},
+		{"only done", done, "upstream stream ended early"},
+		{"no finish", text + done, "upstream stream ended early"},
+		{"no done", text + stop, "upstream stream ended early"},
+		{"aborted", text + abort + done, "upstream stream ended early"},
+		{"reported error", text + failed + done, "engine died"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			g := serve(t, Config{Mode: "passthrough"}, splice.Config{}, replica{generate: func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, c.stream)
+			}})
+			got := ask(g)
+			if got.Error != c.message || !got.Done || len(got.Malformed) > 0 {
+				t.Fatalf("error %q done %v malformed %v", got.Error, got.Done, got.Malformed)
+			}
+			if c.message == "" {
+				wantCount(t, g, "ok", http.StatusOK)
+			} else {
+				wantCount(t, g, "error", http.StatusBadGateway)
+			}
+		})
+	}
+}

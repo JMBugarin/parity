@@ -34,12 +34,19 @@ func (h *HealthChecker) Run(ctx context.Context) {
 	if h.Healthy == 0 {
 		h.Healthy = 1
 	}
-	fails := map[*Replica]int{}
-	oks := map[*Replica]int{}
+	type streak struct{ fails, oks int }
+	seen := map[*Replica]streak{}
 	t := time.NewTicker(h.Interval)
 	defer t.Stop()
 	for {
-		for _, r := range h.Pool.Replicas() {
+		// Carry over only current replicas, so retired ones can be freed.
+		replicas := h.Pool.Replicas()
+		next := make(map[*Replica]streak, len(replicas))
+		for _, r := range replicas {
+			next[r] = seen[r]
+		}
+		seen = next
+		for _, r := range replicas {
 			pctx, cancel := context.WithTimeout(ctx, h.Timeout)
 			err := h.Probe(pctx, r.URL())
 			cancel()
@@ -47,9 +54,9 @@ func (h *HealthChecker) Run(ctx context.Context) {
 				return
 			}
 			if err != nil {
-				oks[r] = 0
-				fails[r]++
-				if fails[r] >= h.Unhealthy && r.healthy.Load() {
+				s := streak{fails: seen[r].fails + 1}
+				seen[r] = s
+				if s.fails >= h.Unhealthy && r.healthy.Load() {
 					h.Pool.SetHealthy(r, false)
 					if h.OnChange != nil {
 						h.OnChange(r, false)
@@ -57,9 +64,9 @@ func (h *HealthChecker) Run(ctx context.Context) {
 				}
 				continue
 			}
-			fails[r] = 0
-			oks[r]++
-			if oks[r] >= h.Healthy {
+			s := streak{oks: seen[r].oks + 1}
+			seen[r] = s
+			if s.oks >= h.Healthy {
 				was := r.healthy.Load()
 				h.Pool.SetHealthy(r, true)
 				if !was && h.OnChange != nil {

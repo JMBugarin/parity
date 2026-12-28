@@ -1,6 +1,8 @@
 package splice
 
 import (
+	"math/rand/v2"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -33,7 +35,8 @@ func TestStopMatcher(t *testing.T) {
 		{"include", []string{"STOP"}, true, []string{"go ST", "OP now"}, "go STOP", true},
 		{"at start", []string{"ab"}, false, []string{"a", "b", "c"}, "", true},
 		{"false prefix released", []string{"STOP"}, false, []string{"ST", "AY"}, "STAY", false},
-		{"earliest wins", []string{"cd", "abc"}, false, []string{"xxabcd"}, "xx", true},
+		{"first to end wins", []string{"abcd", "bc"}, false, []string{"xabcd"}, "xa", true},
+		{"then the first in the list", []string{"bc", "abc"}, false, []string{"xabc"}, "xa", true},
 		{"multibyte", []string{"日本"}, false, []string{"い日", "本語"}, "い", true},
 		{"held at end flushed", []string{"END"}, false, []string{"the E", "N"}, "the EN", false},
 		{"overlapping prefixes", []string{"aab"}, false, []string{"a", "a", "a", "b"}, "a", true},
@@ -64,20 +67,116 @@ func TestStopMatcherNeverReleasesAStopPrefix(t *testing.T) {
 	}
 }
 
+// vLLM v0.34.0 looks at the whole text after every token, once there are more
+// than min_tokens. The matcher must give the same answer for any chunks.
+func TestStopMatcherAgreesWithVLLM(t *testing.T) {
+	rnd := rand.New(rand.NewPCG(3, 5))
+	word := func(n int) string {
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = "ab"[rnd.IntN(2)]
+		}
+		return string(b)
+	}
+	for range 20000 {
+		stops, tokens := make([]string, 1+rnd.IntN(3)), make([]string, 1+rnd.IntN(10))
+		for i := range stops {
+			stops[i] = word(1 + rnd.IntN(4))
+		}
+		for i := range tokens {
+			tokens[i] = word(rnd.IntN(4))
+		}
+		minTokens, include := rnd.IntN(4), rnd.IntN(2) == 0
+
+		want, wantStop := "", ""
+		for i, tok := range tokens {
+			want += tok
+			end := len(want) + 1
+			for _, st := range stops {
+				from := max(0, len(want)-len(tok)-len(st)+1)
+				if k := strings.Index(want[from:], st); i >= minTokens && k >= 0 && from+k+len(st) < end {
+					end, wantStop = from+k+len(st), st
+				}
+			}
+			if wantStop != "" {
+				if !include {
+					end -= len(wantStop)
+				}
+				want = want[:end]
+				break
+			}
+		}
+
+		m := NewStopMatcher(stops, include)
+		got, stop := "", ""
+		for i := 0; i < len(tokens) && stop == ""; {
+			if i < minTokens {
+				got += m.Skip(tokens[i])
+				i++
+				continue
+			}
+			n := min(1+rnd.IntN(3), len(tokens)-i)
+			out, _, st := m.Feed(strings.Join(tokens[i:i+n], ""))
+			got, stop, i = got+out, st, i+n
+		}
+		if got += m.Flush(); got != want || stop != wantStop {
+			t.Fatalf("tokens %q, stops %q, min_tokens %d: got %q %q, want %q %q", tokens, stops, minTokens, got, stop, want, wantStop)
+		}
+	}
+}
+
 func TestJudge(t *testing.T) {
-	if v := judge("abc", "abc"); v != (verdict{}) {
-		t.Fatalf("equal: %+v", v)
+	for _, c := range []struct {
+		decoded, sent string
+		want          verdict
+	}{
+		{"abc", "abc", verdict{}},
+		{"abcdef", "abc", verdict{missing: "def"}},
+		{"abc<|im_end|>", "abc", verdict{}},
+		{"abcd</s>[TOOL_CALLS]", "abc", verdict{missing: "d"}},
+		{"abc <b c>", "abc", verdict{missing: " <b c>"}},
+		{"a<|x|>bc", "abc", verdict{}},
+		{"a<|x|>bcd", "abc", verdict{missing: "d"}},
+		{"a<b>cd", "a<b>c", verdict{missing: "d"}},
+		{"abc\uFFFD", "abc", verdict{cut: 1}},
+		{"abcd\uFFFD\uFFFD", "abc", verdict{cut: 3}},
+		{"abc\uFFFD", "abc\uFFFD", verdict{cut: 1}},
+		{"a<|x|>bc\uFFFD", "abc", verdict{cut: 1}},
+		{"abc<|x|> \uFFFD", "abc", verdict{cut: 1, conflict: true}},
+		{"xyz", "abc", verdict{conflict: true}},
+		{"xyz\uFFFD", "abc", verdict{cut: 1, conflict: true}},
+	} {
+		if got := judge(c.decoded, c.sent); got != c.want {
+			t.Errorf("judge(%q, %q) = %+v, want %+v", c.decoded, c.sent, got, c.want)
+		}
 	}
-	if v := judge("abcdef", "abc"); v.missing != "def" || v.midChar {
-		t.Fatalf("missing: %+v", v)
+}
+
+func TestReadings(t *testing.T) {
+	for _, c := range []struct {
+		raw, want string
+		chars     int
+		out       []string
+	}{
+		{"🦊b", "🦊b", 1, []string{"🦊b"}},
+		{"🦊", "🦊b", 1, []string{"🦊"}},
+		{"user a🦊b", "🦊b", 1, []string{"🦊b"}},
+		{"user a🦊", "🦊b", 1, []string{"🦊"}},
+		{"user x🦊b", "🦊b", 1, nil},
+		{"user a", "🦊b", 1, nil},
+		{"b", "🦊b", 1, []string{"🦊b"}},
+		{" b", " 🦊 b", 2, []string{" 🦊 b"}},
+		{"c", "🦊bc", 1, nil},
+		{"x", "🦊b", 1, nil},
+		{"", "🦊b", 1, []string{"", "🦊"}},
+		{"🦊", "🦊🦊", 1, []string{"🦊", "🦊🦊"}},
+	} {
+		got := (&cut{chars: c.chars, sent: "a", raw: c.raw}).readings(c.want)
+		if !slices.Equal(got, c.out) {
+			t.Errorf("%q as part of %q: got %q, want %q", c.raw, c.want, got, c.out)
+		}
 	}
-	if v := judge("abc�", "abc"); v.missing != "" || !v.midChar {
-		t.Fatalf("mid-char: %+v", v)
-	}
-	if v := judge("abcd�", "abc"); v.missing != "d" || !v.midChar {
-		t.Fatalf("both: %+v", v)
-	}
-	if v := judge("xyz", "abc"); !v.conflict {
-		t.Fatalf("conflict: %+v", v)
+	if got := (&cut{chars: 1, sent: "🦊", raw: "🦊🦊🦊"}).readings("🦊🦊"); !slices.Equal(got, []string{"🦊", "🦊🦊"}) {
+		t.Errorf("repeated after the whole prompt: got %q", got)
 	}
 }

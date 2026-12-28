@@ -8,32 +8,27 @@ import (
 
 // StopCut finds where stop strings end a text produced piece by piece. A
 // stop string counts from the piece in which it completes; when several
-// complete in the same piece the earliest-starting one wins. It returns the
-// index of that piece and the byte offset where the output ends, or -1.
+// complete in the same piece the first to end wins, then the first in the list.
+// It returns the index of that piece and the byte offset where the output ends,
+// or -1.
 func StopCut(pieces []string, stops []string, include bool) (piece, cut int, stop string) {
 	var b strings.Builder
 	for i, p := range pieces {
 		prev := b.Len()
 		b.WriteString(p)
 		t := b.String()
-		best, which := -1, ""
+		end, which := len(t)+1, ""
 		for _, s := range stops {
-			if s == "" {
-				continue
-			}
 			from := max(0, prev-len(s)+1)
-			if k := strings.Index(t[from:], s); k >= 0 {
-				pos := from + k
-				if best < 0 || pos < best {
-					best, which = pos, s
-				}
+			if k := strings.Index(t[from:], s); s != "" && k >= 0 && from+k+len(s) < end {
+				end, which = from+k+len(s), s
 			}
 		}
-		if best >= 0 {
-			if include {
-				best += len(which)
+		if which != "" {
+			if !include {
+				end -= len(which)
 			}
-			return i, best, which
+			return i, end, which
 		}
 	}
 	return -1, -1, ""
@@ -90,11 +85,11 @@ func DetsimSampled(m *detsim.Model, prompt []int, t *Transcript, sp detsim.Sampl
 		if a.StartAt != next {
 			return &Violation{"attempt_bounds", "attempt " + itoa(a.N) + " starts at " + itoa(a.StartAt) + ", previous ended at " + itoa(next)}
 		}
-		end := a.StartAt + a.Tokens
-		next = end
-		if a.StartAt > len(ids) || end > len(ids) {
+		if a.Tokens < 0 || a.Tokens > len(ids)-a.StartAt {
 			return &Violation{"attempt_bounds", "attempt token range outside the stream"}
 		}
+		end := a.StartAt + a.Tokens
+		next = end
 		prefix := append(append([]int(nil), prompt...), ids[:a.StartAt]...)
 		want, _ := m.Run(prefix, a.Tokens, sp)
 		if v := CompareTokens(ids[a.StartAt:end], want); v != nil {

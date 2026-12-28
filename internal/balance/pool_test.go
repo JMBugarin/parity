@@ -2,8 +2,10 @@ package balance
 
 import (
 	"context"
+	"runtime"
 	"testing"
 	"time"
+	"weak"
 )
 
 func pool(policy Policy, names ...string) *Pool {
@@ -111,6 +113,26 @@ func TestDrainOnTerminatingOrRemoved(t *testing.T) {
 	}
 }
 
+func TestDrainOnReadinessLoss(t *testing.T) {
+	p := pool(RoundRobin, "a")
+	old := p.Get("a")
+	p.Update([]Endpoint{{Name: "a", URL: "http://a"}})
+	select {
+	case <-old.Draining():
+	default:
+		t.Fatal("streams were not told that their replica is not ready")
+	}
+	p.Update([]Endpoint{{Name: "a", URL: "http://a", Ready: true}})
+	if pick(t, p) != "a" {
+		t.Fatal("a recovered replica gets no requests")
+	}
+	select {
+	case <-p.Get("a").Draining():
+		t.Fatal("a recovered replica is still draining")
+	default:
+	}
+}
+
 func TestPickWaitsForAReplica(t *testing.T) {
 	p := NewPool(Options{})
 	go func() {
@@ -151,6 +173,36 @@ func TestStallTimeoutFromGaps(t *testing.T) {
 	if got := r.StallTimeout(); got != 2*time.Second {
 		t.Fatalf("clamped to max, got %s", got)
 	}
+}
+
+func TestFirstStallTimeoutUsesEveryGap(t *testing.T) {
+	r := pool(RoundRobin, "a").Get("a")
+	r.ObserveGap(time.Millisecond)
+	for range gapWarmup - 1 {
+		r.ObserveGap(50 * time.Millisecond)
+	}
+	if got := r.StallTimeout(); got != 500*time.Millisecond {
+		t.Fatalf("10 × p99 of 50 ms = %s", got)
+	}
+}
+
+func TestHealthCheckerForgetsRetiredReplicas(t *testing.T) {
+	p := pool(RoundRobin, "old")
+	old := weak.Make(p.Get("old"))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	(&HealthChecker{Pool: p, Interval: time.Millisecond, Probe: func(_ context.Context, url string) error {
+		if url == "http://old" {
+			p.Update([]Endpoint{{Name: "new", URL: "http://new", Ready: true}})
+			return nil
+		}
+		runtime.GC()
+		if old.Value() != nil {
+			t.Error("the checker still holds a replica that is gone")
+		}
+		cancel()
+		return nil
+	}}).Run(ctx)
 }
 
 func TestParseStatic(t *testing.T) {

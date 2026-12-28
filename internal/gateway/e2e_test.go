@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -75,22 +77,43 @@ func expected(c *harness.Cluster, k call) (*checker.Expected, []int) {
 	return checker.DetsimExpected(e.Model, prompt, k.maxTokens, sp, k.stop, false), prompt
 }
 
-func cluster(t *testing.T) *harness.Cluster {
-	c := harness.Start(harness.Options{
+func cluster(t *testing.T, change ...func(*harness.Options)) *harness.Cluster {
+	o := harness.Options{
 		Replicas: 2,
 		Detsim:   detsim.Config{Seed: 11, EOSPeriod: 300},
-		Splice:   splice.Config{VerifySplice: true, FirstTokenTimeout: 2 * time.Second, AbortTimeout: 200 * time.Millisecond, DrainGrace: 100 * time.Millisecond},
+		Splice:   splice.Config{MaxSplices: 2, MaxRetries: 2, VerifySplice: true, FirstTokenTimeout: 2 * time.Second, AbortTimeout: 200 * time.Millisecond, DrainGrace: 100 * time.Millisecond},
 		Stall:    balance.StallConfig{Default: 150 * time.Millisecond, Min: 50 * time.Millisecond, Max: 300 * time.Millisecond, Multiplier: 10},
-	})
+	}
+	for _, f := range change {
+		f(&o)
+	}
+	c := harness.Start(o)
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		if err := c.Idle(ctx); err != nil {
 			t.Errorf("engines still generating after the test: %v", err)
 		}
+		for _, line := range metrics(c, "parity_continuity_violations_total{") {
+			if !strings.HasSuffix(line, " 0") {
+				t.Error(line)
+			}
+		}
 		c.Close()
 	})
 	return c
+}
+
+func metrics(c *harness.Cluster, prefix string) []string {
+	w := httptest.NewRecorder()
+	c.Gateway.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	var out []string
+	for line := range strings.Lines(w.Body.String()) {
+		if strings.HasPrefix(line, prefix) {
+			out = append(out, strings.TrimSpace(line))
+		}
+	}
+	return out
 }
 
 func checkAgainstReference(t *testing.T, c *harness.Cluster, k call) *checker.Transcript {
@@ -139,6 +162,26 @@ func TestFailoverFaults(t *testing.T) {
 				t.Fatalf("expected a failover, usage %+v", got.Usage.Parity)
 			}
 		})
+	}
+}
+
+// TestFailureAtEveryPosition ends the first attempt after each token in turn.
+// Some of these positions are inside a character.
+func TestFailureAtEveryPosition(t *testing.T) {
+	const tokens = 200
+	for _, fault := range []string{"1:eof@%d", "1:abort@%d", "*:chunk=3;1:eof@%d", "*:holdback;1:eof@%d", "*:holdback,chunk=3;1:abort@%d"} {
+		for _, fixed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s fixed=%v", fault, fixed), func(t *testing.T) {
+				t.Parallel()
+				c := cluster(t, func(o *harness.Options) {
+					o.Detsim.FixedDetok = fixed
+					o.Stall = balance.StallConfig{Min: 2 * time.Second}
+				})
+				for at := range tokens {
+					checkAgainstReference(t, c, call{content: "a story about 🦊 and 日本", maxTokens: tokens, stream: true, ignoreEOS: true, fault: fmt.Sprintf(fault, at)})
+				}
+			})
+		}
 	}
 }
 
@@ -224,12 +267,23 @@ func TestClientCancelAbortsUpstream(t *testing.T) {
 	if err := c.Idle(ictx); err != nil {
 		t.Fatalf("upstream generation kept running after the client left: %v", err)
 	}
+	const want = `parity_requests_total{code="499",outcome="client_cancel"} 1`
+	for end := time.Now().Add(2 * time.Second); !slices.Contains(metrics(c, "parity_requests_total"), want); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("got %q", metrics(c, "parity_requests_total"))
+		}
+	}
 }
 
-// TestReplicaDrain marks one replica terminating while streams run on it.
-// Every stream must finish unchanged, and the ones on the draining replica
-// must move after the drain grace.
+// TestReplicaDrain retires one replica while streams run on it. Every stream
+// must finish unchanged, and the ones on that replica must move after the drain
+// grace.
 func TestReplicaDrain(t *testing.T) {
+	t.Run("terminating", func(t *testing.T) { drain(t, balance.Endpoint{Ready: true, Terminating: true}) })
+	t.Run("not ready", func(t *testing.T) { drain(t, balance.Endpoint{}) })
+}
+
+func drain(t *testing.T, state balance.Endpoint) {
 	c := cluster(t)
 	const n = 8
 	type out struct {
@@ -244,7 +298,12 @@ func TestReplicaDrain(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	var eps []balance.Endpoint
 	for i, s := range c.Servers {
-		eps = append(eps, balance.Endpoint{Name: "engine-" + string(rune('a'+i)), URL: s.URL, Ready: true, Terminating: i == 0})
+		e := balance.Endpoint{Ready: true}
+		if i == 0 {
+			e = state
+		}
+		e.Name, e.URL = "engine-"+string(rune('a'+i)), s.URL
+		eps = append(eps, e)
 	}
 	c.Pool.Update(eps)
 	drained := 0
@@ -263,6 +322,20 @@ func TestReplicaDrain(t *testing.T) {
 	}
 	if drained == 0 {
 		t.Fatal("no stream moved off the draining replica")
+	}
+}
+
+// TestDrainWithNowhereToGo drains the only replica. Leaving it would end the
+// stream, so it stays.
+func TestDrainWithNowhereToGo(t *testing.T) {
+	c := cluster(t, func(o *harness.Options) { o.Replicas = 1 })
+	k := call{content: "last one", maxTokens: 150, stream: true, ignoreEOS: true, fault: "*:drip/3ms"}
+	time.AfterFunc(50*time.Millisecond, func() {
+		c.Pool.Update([]balance.Endpoint{{Name: "engine-a", URL: c.Servers[0].URL, Ready: true, Terminating: true}})
+	})
+	got := checkAgainstReference(t, c, k)
+	if n := len(got.Usage.Parity.Attempts); n != 1 {
+		t.Fatalf("%d attempts", n)
 	}
 }
 

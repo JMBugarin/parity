@@ -64,7 +64,12 @@ type StallConfig struct {
 	Default time.Duration
 }
 
-const gapWindow = 512
+const (
+	gapWindow = 512
+	// gapWarmup is how many gaps give the first p99, and how many more pass
+	// before each new one.
+	gapWarmup = 32
+)
 
 func newReplica(e Endpoint, sc StallConfig) *Replica {
 	r := &Replica{name: e.Name, url: e.URL, drainCh: make(chan struct{}), gaps: make([]time.Duration, gapWindow), stall: sc}
@@ -108,7 +113,7 @@ func (r *Replica) ObserveGap(d time.Duration) {
 		r.gapN++
 	}
 	r.sinceP99++
-	if r.sinceP99 >= 32 || r.p99 == 0 {
+	if r.sinceP99 >= gapWarmup {
 		r.sinceP99 = 0
 		w := slices.Clone(r.gaps[:r.gapN])
 		sort.Slice(w, func(i, j int) bool { return w[i] < w[j] })
@@ -121,7 +126,7 @@ func (r *Replica) StallTimeout() time.Duration {
 	r.mu.Lock()
 	p99, n := r.p99, r.gapN
 	r.mu.Unlock()
-	if n < 32 {
+	if n < gapWarmup {
 		return r.stall.Default
 	}
 	d := time.Duration(float64(p99) * r.stall.Multiplier)
@@ -176,8 +181,9 @@ func NewPool(o Options) *Pool {
 	return &Pool{policy: o.Policy, stall: o.Stall, eject: o.Eject, byName: map[string]*Replica{}, changed: make(chan struct{})}
 }
 
-// Update replaces the endpoint set. Endpoints that disappear or turn
-// terminating start draining; their in-flight streams keep their leases.
+// Update replaces the endpoint set. Endpoints that disappear, turn terminating
+// or stop being ready start draining; their in-flight streams keep their
+// leases. An endpoint that comes back gets a fresh Replica.
 func (p *Pool) Update(eps []Endpoint) {
 	p.mu.Lock()
 	seen := map[string]bool{}
@@ -194,7 +200,7 @@ func (p *Pool) Update(eps []Endpoint) {
 			p.byName[e.Name] = r
 		}
 		r.ready.Store(e.Ready && !e.Terminating)
-		if e.Terminating {
+		if e.Terminating || !e.Ready {
 			r.startDrain()
 		}
 		next = append(next, r)

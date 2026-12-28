@@ -11,7 +11,9 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -39,8 +41,12 @@ type Config struct {
 	// ForwardPrefixes lists client header prefixes copied to every
 	// upstream call, e.g. "X-Detsim-" for fault injection in tests.
 	ForwardPrefixes []string
-	RequestTimeout  time.Duration
-	RenderRetries   int
+	// RequestTimeout bounds a request from its first header to its last
+	// response byte.
+	RequestTimeout time.Duration
+	// RenderRetries bounds retries of render and, in passthrough mode, of
+	// the request itself. Zero means none.
+	RenderRetries int
 }
 
 type Gateway struct {
@@ -72,9 +78,6 @@ func New(cfg Config, engine *splice.Engine, pool *balance.Pool, up *upstream.Cli
 	if cfg.RequestTimeout == 0 {
 		cfg.RequestTimeout = 10 * time.Minute
 	}
-	if cfg.RenderRetries == 0 {
-		cfg.RenderRetries = 2
-	}
 	if tracer == nil {
 		tracer = noop.NewTracerProvider().Tracer("parity")
 	}
@@ -89,7 +92,16 @@ func New(cfg Config, engine *splice.Engine, pool *balance.Pool, up *upstream.Cli
 	return g
 }
 
-func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) { g.mux.ServeHTTP(w, r) }
+// ServeHTTP gives every request its time budget. A context cannot interrupt a
+// socket, so the connection gets a deadline too. The work must end a little
+// earlier, which leaves time to tell the client.
+func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	end := time.Now().Add(g.cfg.RequestTimeout)
+	_ = http.NewResponseController(w).SetWriteDeadline(end)
+	ctx, cancel := context.WithDeadline(r.Context(), end.Add(-min(g.cfg.RequestTimeout/10, time.Second)))
+	defer cancel()
+	g.mux.ServeHTTP(w, r.WithContext(ctx))
+}
 
 // StartDrain makes /ready fail so load balancers stop sending new requests.
 // Requests that still arrive are served.
@@ -134,22 +146,32 @@ func (g *Gateway) handleReplicas(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *Gateway) handleModels(w http.ResponseWriter, r *http.Request) {
-	l, err := g.pool.Pick(r.Context(), nil)
+	l, err := g.pick(r.Context(), nil)
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "no replica available")
 		return
 	}
 	defer l.Release()
-	req, _ := http.NewRequestWithContext(r.Context(), http.MethodGet, l.URL()+"/v1/models", nil)
-	resp, err := http.DefaultClient.Do(req)
+	code, body, err := g.up.Models(r.Context(), l.URL())
 	if err != nil {
-		writeError(w, http.StatusBadGateway, err.Error())
+		code = http.StatusBadGateway
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			code = http.StatusGatewayTimeout
+		}
+		writeError(w, code, err.Error())
 		return
 	}
-	defer resp.Body.Close()
 	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, resp.Body)
+	w.WriteHeader(code)
+	_, _ = w.Write(body)
+}
+
+// pick waits for a replica as long as the engine does.
+func (g *Gateway) pick(ctx context.Context, exclude []string) (splice.Lease, error) {
+	ctx, cancel := context.WithTimeout(ctx, g.engine.Config().PickWait)
+	defer cancel()
+	return g.pool.Pick(ctx, exclude)
 }
 
 func writeError(w http.ResponseWriter, code int, msg string) {
@@ -205,20 +227,26 @@ func (g *Gateway) handleChat(w http.ResponseWriter, r *http.Request) {
 		g.active.Add(-1)
 		g.metrics.ActiveStreams.Dec()
 	}()
-	ctx, cancel := context.WithTimeout(r.Context(), g.cfg.RequestTimeout)
-	defer cancel()
-	ctx = propagation.TraceContext{}.Extract(ctx, propagation.HeaderCarrier(r.Header))
+	ctx := propagation.TraceContext{}.Extract(r.Context(), propagation.HeaderCarrier(r.Header))
 	ctx, span := g.tracer.Start(ctx, "chat.completions", trace.WithSpanKind(trace.SpanKindServer))
 	defer span.End()
 
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, g.cfg.MaxBodyBytes))
+	body, code, err := g.readBody(w, r)
 	if err != nil {
-		g.reject(w, span, http.StatusRequestEntityTooLarge, "request body too large")
+		g.reject(w, span, code, err.Error())
 		return
 	}
+	var fields map[string]json.RawMessage
 	var cr clientRequest
-	if err := json.Unmarshal(body, &cr); err != nil {
+	if err = json.Unmarshal(body, &fields); err == nil {
+		err = json.Unmarshal(body, &cr)
+	}
+	if err != nil {
 		g.reject(w, span, http.StatusBadRequest, "invalid JSON: "+err.Error())
+		return
+	}
+	if fields == nil {
+		g.reject(w, span, http.StatusBadRequest, "request body must be a JSON object")
 		return
 	}
 	switch {
@@ -237,15 +265,21 @@ func (g *Gateway) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	id := r.Header.Get("X-Request-Id")
+	// Two calls can share a client's ID. Replicas get one that is unique, so
+	// an abort can only reach the call it was meant for.
+	id, session := r.Header.Get("X-Request-Id"), newID()
 	if id == "" || len(id) > 64 || strings.ContainsAny(id, " \t\r\n/") {
-		id = newID()
+		id = session
+	} else {
+		session = id + "-" + session
 	}
-	span.SetAttributes(attribute.String("parity.request_id", id))
+	span.SetAttributes(attribute.String("parity.request_id", id), attribute.String("parity.session_id", session))
 	fwd := g.forwardHeaders(r)
-	rendered, code, err := g.render(ctx, body, fwd, id)
+	rendered, code, err := g.render(ctx, fields, fwd, session)
 	if err != nil {
-		g.reject(w, span, code, err.Error())
+		if !g.expired(ctx, w, span) {
+			g.reject(w, span, code, err.Error())
+		}
 		return
 	}
 	maxTok, ok := rendered.Int("max_tokens")
@@ -259,7 +293,7 @@ func (g *Gateway) handleChat(w http.ResponseWriter, r *http.Request) {
 		model = cr.Model
 	}
 	req := &splice.Request{
-		ID:          id,
+		ID:          session,
 		Rendered:    rendered,
 		Model:       model,
 		Stops:       rendered.Stops(),
@@ -278,6 +312,9 @@ func (g *Gateway) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 	res := g.engine.Run(ctx, req, out)
 	out.finish(res)
+	if res.Err == nil && len(out.ids) != res.CompletionTokens {
+		g.metrics.Violation("usage_mismatch")
+	}
 	g.metrics.CompletionToks.Add(float64(res.CompletionTokens))
 	span.SetAttributes(
 		attribute.Int("parity.failovers", res.Failovers),
@@ -296,17 +333,55 @@ func (g *Gateway) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// readBody reads the whole request body, or gives the HTTP status that says
+// why it could not.
+func (g *Gateway) readBody(w http.ResponseWriter, r *http.Request) ([]byte, int, error) {
+	rc := http.NewResponseController(w)
+	end, _ := r.Context().Deadline()
+	_ = rc.SetReadDeadline(end)
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, g.cfg.MaxBodyBytes))
+	var tooBig *http.MaxBytesError
+	switch {
+	case errors.As(err, &tooBig):
+		return nil, http.StatusRequestEntityTooLarge, errors.New("request body too large")
+	case errors.Is(err, os.ErrDeadlineExceeded):
+		return nil, http.StatusRequestTimeout, errors.New("request body did not arrive in time")
+	case err != nil:
+		return nil, http.StatusBadRequest, errors.New("could not read the request body")
+	}
+	// The server keeps reading to notice a disconnect. A deadline there would
+	// look like one.
+	_ = rc.SetReadDeadline(time.Time{})
+	return body, 0, nil
+}
+
+// expired ends a request whose context is over: with 504 if time ran out, and
+// without a response if the client left.
+func (g *Gateway) expired(ctx context.Context, w http.ResponseWriter, span trace.Span) bool {
+	if ctx.Err() == nil {
+		return false
+	}
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		g.reject(w, span, http.StatusGatewayTimeout, splice.ErrDeadline.Error())
+	} else {
+		g.metrics.Requests.WithLabelValues("client_cancel", "499").Inc()
+	}
+	return true
+}
+
 func (g *Gateway) reject(w http.ResponseWriter, span trace.Span, code int, msg string) {
 	span.SetStatus(codes.Error, msg)
-	g.metrics.Requests.WithLabelValues("rejected", strconv.Itoa(code)).Inc()
+	outcome := "rejected"
+	if code >= 500 {
+		outcome = "error"
+	}
+	g.metrics.Requests.WithLabelValues(outcome, strconv.Itoa(code)).Inc()
 	writeError(w, code, msg)
 }
 
 // render applies the chat template once, on any replica, retrying on
 // another replica if one is down.
-func (g *Gateway) render(ctx context.Context, body []byte, fwd http.Header, id string) (*upstream.Rendered, int, error) {
-	var m map[string]json.RawMessage
-	_ = json.Unmarshal(body, &m)
+func (g *Gateway) render(ctx context.Context, m map[string]json.RawMessage, fwd http.Header, id string) (*upstream.Rendered, int, error) {
 	m["stream"] = json.RawMessage("false")
 	delete(m, "stream_options")
 	delete(m, "return_token_ids")
@@ -318,7 +393,7 @@ func (g *Gateway) render(ctx context.Context, body []byte, fwd http.Header, id s
 	var failed []string
 	var lastErr error
 	for i := 0; i <= g.cfg.RenderRetries; i++ {
-		l, err := g.pool.Pick(ctx, failed)
+		l, err := g.pick(ctx, failed)
 		if err != nil {
 			return nil, http.StatusServiceUnavailable, errors.New("no replica available")
 		}
@@ -359,9 +434,9 @@ type output struct {
 
 	started bool
 	broken  bool
+	notes   []string
 	text    strings.Builder
 	ids     []int
-	buf     []byte
 }
 
 type delta struct {
@@ -400,21 +475,34 @@ type parityUsage struct {
 	Attempts        []splice.AttemptInfo `json:"attempts"`
 }
 
-func (o *output) begin() {
+func (o *output) begin() error {
 	if o.started {
-		return
+		return nil
 	}
 	o.started = true
-	if !o.stream {
-		return
-	}
 	h := o.w.Header()
 	h.Set("Content-Type", "text/event-stream; charset=utf-8")
 	h.Set("Cache-Control", "no-cache")
 	h.Set("X-Accel-Buffering", "no")
 	o.w.WriteHeader(http.StatusOK)
 	o.sw = sse.NewWriter(o.w)
-	o.send(chunk{Choices: []chunkChoice{{Delta: delta{Role: "assistant"}}}}, true)
+	if err := o.send(chunk{Choices: []chunkChoice{{Delta: delta{Role: "assistant"}}}}, true); err != nil {
+		return err
+	}
+	for _, n := range o.notes {
+		if err := o.write(o.sw.Comment(n)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// write remembers that the client can no longer be reached.
+func (o *output) write(err error) error {
+	if err != nil {
+		o.broken = true
+	}
+	return err
 }
 
 func (o *output) send(c chunk, role bool) error {
@@ -424,11 +512,7 @@ func (o *output) send(c chunk, role bool) error {
 		// {"role":"assistant","content":""}, as vLLM sends it.
 		b = []byte(strings.Replace(string(b), `"delta":{"role":"assistant"}`, `"delta":{"role":"assistant","content":""}`, 1))
 	}
-	if err := o.sw.Data(b); err != nil {
-		o.broken = true
-		return err
-	}
-	return nil
+	return o.write(o.sw.Data(b))
 }
 
 func (o *output) Delta(text string, ids []int) error {
@@ -444,7 +528,9 @@ func (o *output) Delta(text string, ids []int) error {
 	if text == "" && (!o.tokenIDs || len(ids) == 0) {
 		return nil
 	}
-	o.begin()
+	if err := o.begin(); err != nil {
+		return err
+	}
 	c := chunkChoice{Delta: delta{Content: text}}
 	if o.tokenIDs {
 		c.TokenIDs = ids
@@ -456,9 +542,14 @@ func (o *output) Note(n splice.Note) {
 	if !o.stream || !o.debug {
 		return
 	}
-	o.begin()
-	_ = o.sw.Comment("parity resume attempt=" + strconv.Itoa(n.Attempt) + " replica=" + n.Replica +
-		" from=" + n.From + " reason=" + n.Reason + " at=" + strconv.Itoa(n.Committed))
+	text := "parity resume attempt=" + strconv.Itoa(n.Attempt) + " replica=" + n.Replica +
+		" from=" + n.From + " reason=" + n.Reason + " at=" + strconv.Itoa(n.Committed)
+	if !o.started {
+		// Sending it now would turn a later failure into a 200.
+		o.notes = append(o.notes, text)
+		return
+	}
+	_ = o.write(o.sw.Comment(text))
 }
 
 func (o *output) finish(res *splice.Result) {
@@ -493,7 +584,7 @@ func (o *output) finish(res *splice.Result) {
 		_ = json.NewEncoder(o.w).Encode(resp)
 		return
 	}
-	o.begin()
+	_ = o.begin()
 	_ = o.send(chunk{Choices: []chunkChoice{{FinishReason: &fr, StopReason: res.StopReason}}}, false)
 	if o.usage {
 		_ = o.send(chunk{Choices: []chunkChoice{}, Usage: u}, false)

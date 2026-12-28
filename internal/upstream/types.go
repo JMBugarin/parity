@@ -124,7 +124,6 @@ func (r *Rendered) GenerateBody(a Attempt) ([]byte, error) {
 	}
 	delete(sp, "stop")
 	delete(sp, "output_kind")
-	delete(sp, "include_stop_str_in_output")
 	sp["output_text_buffer_length"] = json.RawMessage("0")
 	sp["max_tokens"] = mustJSON(a.MaxTokens)
 	if _, ok := r.Sampling["min_tokens"]; ok || a.MinTokens > 0 {

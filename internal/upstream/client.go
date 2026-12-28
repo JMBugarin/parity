@@ -75,9 +75,9 @@ func (e *Error) Retryable() bool {
 var ErrDone = errors.New("upstream: done")
 
 type Options struct {
-	DialTimeout   time.Duration
-	HeaderTimeout time.Duration
-	// CallTimeout bounds render, abort and detokenize.
+	DialTimeout time.Duration
+	// CallTimeout bounds every call except Generate, which the caller
+	// bounds with its context.
 	CallTimeout  time.Duration
 	MaxEventSize int
 	Transport    http.RoundTripper
@@ -94,16 +94,12 @@ func NewTransport(o Options) *http.Transport {
 	if o.DialTimeout == 0 {
 		o.DialTimeout = 2 * time.Second
 	}
-	if o.HeaderTimeout == 0 {
-		o.HeaderTimeout = 15 * time.Second
-	}
 	return &http.Transport{
-		DialContext:           (&net.Dialer{Timeout: o.DialTimeout, KeepAlive: 15 * time.Second}).DialContext,
-		MaxIdleConns:          2048,
-		MaxIdleConnsPerHost:   512,
-		IdleConnTimeout:       90 * time.Second,
-		ResponseHeaderTimeout: o.HeaderTimeout,
-		DisableCompression:    true,
+		DialContext:         (&net.Dialer{Timeout: o.DialTimeout, KeepAlive: 15 * time.Second}).DialContext,
+		MaxIdleConns:        2048,
+		MaxIdleConnsPerHost: 512,
+		IdleConnTimeout:     90 * time.Second,
+		DisableCompression:  true,
 	}
 }
 
@@ -280,6 +276,21 @@ func (c *Client) Detokenize(ctx context.Context, base, model string, ids []int) 
 		return "", &Error{Kind: KindDecode, Err: err}
 	}
 	return out.Prompt, nil
+}
+
+// Models fetches GET /v1/models.
+func (c *Client) Models(ctx context.Context, base string) (int, []byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/v1/models", nil)
+	if err != nil {
+		return 0, nil, err
+	}
+	resp, err := c.call.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	return resp.StatusCode, b, err
 }
 
 // Health probes GET /health.
