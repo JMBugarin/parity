@@ -6,12 +6,14 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"slices"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -37,6 +39,9 @@ type replica struct {
 }
 
 func (e replica) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/health" {
+		return
+	}
 	body, _ := io.ReadAll(r.Body)
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	switch r.URL.Path {
@@ -811,6 +816,60 @@ func TestLaterResumedMismatch(t *testing.T) {
 		}))
 		if got.Error == "" || got.Finish != "" || got.Text != "ab" || !slices.Equal(got.IDs, []int{2, 3}) || !got.Done || len(got.Malformed) > 0 {
 			t.Errorf("last %q: %+v", last, got)
+		}
+	}
+}
+
+// restarting refuses each connection until the engines are back.
+type restarting struct {
+	http.RoundTripper
+	back atomic.Int64
+}
+
+func (d *restarting) RoundTrip(r *http.Request) (*http.Response, error) {
+	if time.Now().UnixNano() < d.back.Load() {
+		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
+	}
+	return d.RoundTripper.RoundTrip(r)
+}
+
+func TestAllEnginesRestart(t *testing.T) {
+	d := &restarting{RoundTripper: upstream.NewTransport(upstream.Options{})}
+	g := serve(t, Config{}, splice.Config{}, replica{rendered: upTo(4), generate: func(w http.ResponseWriter, r *http.Request) {
+		if firstAttempt(r) {
+			sendChunk(w, []int{2, 3}, "ab", "")
+			d.back.Store(time.Now().Add(300 * time.Millisecond).UnixNano())
+			panic(http.ErrAbortHandler)
+		}
+		sendChunk(w, []int{4, 5}, "cd", "length")
+	}})
+	g.up = upstream.New(upstream.Options{Transport: d})
+	g.engine = splice.NewEngine(splice.Config{MaxSplices: 2, MaxRetries: 2}, g.up, g.pool, nil, nil)
+	defer g.engine.Wait()
+	start := time.Now()
+	if x := ask(g); x.Text != "abcd" {
+		t.Errorf("after %v: text %q, error %q", time.Since(start).Round(time.Millisecond), x.Text, x.Error)
+	}
+}
+
+func TestRestartPickWait(t *testing.T) {
+	for _, before := range []bool{false, true} {
+		d := &restarting{RoundTripper: upstream.NewTransport(upstream.Options{})}
+		g := serve(t, Config{RequestTimeout: 3 * time.Second}, splice.Config{}, replica{rendered: upTo(4), generate: func(w http.ResponseWriter, r *http.Request) {
+			if !before {
+				sendChunk(w, []int{2, 3}, "ab", "")
+			}
+			d.back.Store(time.Now().Add(time.Minute).UnixNano())
+			panic(http.ErrAbortHandler)
+		}})
+		g.up = upstream.New(upstream.Options{Transport: d})
+		g.engine = splice.NewEngine(splice.Config{PickWait: 200 * time.Millisecond, MaxRetries: 2, MaxSplices: 2}, g.up, g.pool, nil, nil)
+		start := time.Now()
+		x := ask(g)
+		elapsed := time.Since(start)
+		g.engine.Wait()
+		if x.Error == "" || x.Finish != "" || elapsed < 180*time.Millisecond || elapsed > time.Second || before && x.Text != "" || !before && x.Text != "ab" {
+			t.Errorf("before=%v elapsed=%s result=%+v", before, elapsed, x)
 		}
 	}
 }

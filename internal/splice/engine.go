@@ -30,6 +30,7 @@ import (
 
 // Upstream is the part of the vLLM client the engine needs.
 type Upstream interface {
+	Health(context.Context, string) error
 	Generate(ctx context.Context, base string, body []byte, hdr http.Header) (*upstream.Stream, error)
 	Abort(ctx context.Context, base string, ids ...string) error
 	Detokenize(ctx context.Context, base, model string, ids []int) (string, error)
@@ -362,11 +363,23 @@ func (s *session) run() {
 func (s *session) pick() (Lease, error) {
 	ctx, cancel := context.WithTimeout(s.ctx, s.e.cfg.PickWait)
 	defer cancel()
-	l, err := s.e.picker.Pick(ctx, s.failed)
-	if err != nil {
-		return nil, fmt.Errorf("no replica available: %w", err)
+	for {
+		l, err := s.e.picker.Pick(ctx, s.failed)
+		if err != nil {
+			return nil, fmt.Errorf("no replica available: %w", err)
+		}
+		if !slices.Contains(s.failed, l.Name()) || s.e.up.Health(ctx, l.URL()) == nil {
+			return l, nil
+		}
+		// A failed probe costs no retry or splice. Release the lease
+		// before sleeping so other requests can pick independently.
+		l.Release()
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("no replica recovered: %w", ctx.Err())
+		case <-time.After(50 * time.Millisecond):
+		}
 	}
-	return l, nil
 }
 
 // gone ends the request because its context did: either the client left or
