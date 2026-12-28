@@ -1,10 +1,18 @@
 """Parity's bounded L4 experiment. Run from the repository root with Modal."""
 
+import concurrent.futures
+import contextlib
+import hashlib
 import json
 import os
+import re
+import signal
 import statistics
 import subprocess
 import time
+import urllib.error
+import urllib.request
+import uuid
 from pathlib import Path
 
 import modal
@@ -12,6 +20,9 @@ import modal
 MODEL = "Qwen/Qwen3-1.7B"
 REV = "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"
 IMAGE = "vllm/vllm-openai@sha256:cf5b2fdd087eb4f6d261736967cc5cde974bd22ff4df50365f8fa419b6b4c484"
+GATEWAY = "/parity-gateway"
+PORTS = {"a": 8000, "b": 8001, "gateway": 8080}
+WARMUP = "Explain how a zip fastener holds two pieces of cloth together."
 app = modal.App("parity-e3")
 image = (
     modal.Image.from_registry(IMAGE)
@@ -20,7 +31,7 @@ image = (
     .run_commands(
         f"python3 -c \"from huggingface_hub import snapshot_download; snapshot_download('{MODEL}',revision='{REV}',local_dir='/model',ignore_patterns=['*.bin','*.gguf'])\""
     )
-    .add_local_file("bin/parity-gateway-linux", "/parity-gateway")
+    .add_local_file("bin/parity-gateway-linux", GATEWAY)
 )
 
 
@@ -44,78 +55,65 @@ def probe():
     }
 
 
+@contextlib.contextmanager
 def serve(port, invariant):
-    import signal
-    from contextlib import contextmanager
-
-    import requests
-
-    @contextmanager
-    def server():
-        log = Path(f"/tmp/vllm-{port}.log")
-        command = [
-            "vllm",
-            "serve",
-            "/model",
-            "--served-model-name",
-            "parity",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(port),
-            "--enable-scale-out",
-            "--dtype",
-            "bfloat16",
-            "--max-model-len",
-            "1024",
-            "--max-num-seqs",
-            "8",
-            "--max-num-batched-tokens",
-            "2048",
-            "--gpu-memory-utilization",
-            "0.4",
-            "--enable-prefix-caching",
-        ]
-        with log.open("w") as f:
-            proc = subprocess.Popen(
-                command,
-                stdout=f,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-                env={
-                    **os.environ,
-                    "VLLM_BATCH_INVARIANT": str(int(invariant)),
-                    "VLLM_USE_BREAKABLE_CUDAGRAPH": "1",
-                    "HF_HUB_OFFLINE": "1",
-                    "NO_COLOR": "1",
-                },
-            )
-        try:
-            for _ in range(420):
-                if proc.poll() is not None:
-                    raise RuntimeError(log.read_text()[-2600:])
-                try:
-                    if requests.get(f"http://127.0.0.1:{port}/health", timeout=2).ok:
-                        break
-                except requests.RequestException:
-                    pass
-                time.sleep(1)
-            else:
+    log = Path(f"/tmp/vllm-{port}.log")
+    command = [
+        "vllm",
+        "serve",
+        "/model",
+        "--served-model-name",
+        "parity",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+        "--enable-scale-out",
+        "--dtype",
+        "bfloat16",
+        "--max-model-len",
+        "1024",
+        "--max-num-seqs",
+        "8",
+        "--max-num-batched-tokens",
+        "2048",
+        "--gpu-memory-utilization",
+        "0.4",
+        "--no-enable-prefix-caching",
+    ]
+    with log.open("w") as f:
+        proc = subprocess.Popen(
+            command,
+            stdout=f,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            env={
+                **os.environ,
+                "VLLM_BATCH_INVARIANT": str(int(invariant)),
+                "VLLM_USE_BREAKABLE_CUDAGRAPH": "1",
+                "HF_HUB_OFFLINE": "1",
+                "NO_COLOR": "1",
+            },
+        )
+    try:
+        deadline = time.monotonic() + 420
+        while True:
+            if proc.poll() is not None:
+                raise RuntimeError(log.read_text()[-2600:])
+            with contextlib.suppress(OSError, RuntimeError):
+                request(port, "/health", timeout=2).close()
+                break
+            if time.monotonic() > deadline:
                 raise TimeoutError(log.read_text()[-1800:])
-            yield proc
-        finally:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            proc.wait()
-
-    return server()
+            time.sleep(0.2)
+        yield proc
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
 
 
 def config(port):
-    import re
-
     lines = Path(f"/tmp/vllm-{port}.log").read_text().splitlines()
     evidence = [
         re.sub(r"\x1b\[[0-9;]*m", "", line)[-1500:]
@@ -147,11 +145,7 @@ def config(port):
     }
 
 
-def prompt(i):
-    question = (
-        f"Explain how to design a reliable queue for {i + 1} workers. "
-        "Include pseudocode and failure examples."
-    )
+def prompt(question):
     return {
         "model": "parity",
         "messages": [{"role": "user", "content": question}],
@@ -164,25 +158,37 @@ def prompt(i):
     }
 
 
-def request(port, path, body):
-    import requests
-
-    response = requests.post(
-        f"http://127.0.0.1:{port}" + path,
-        json=body,
-        timeout=120,
-        stream=True,
-        headers={"X-Parity-Debug": "1"},
+def request(port, path, body=None, timeout=120):
+    call = urllib.request.Request(
+        f"http://127.0.0.1:{port}{path}",
+        None if body is None else json.dumps(body).encode(),
+        {"Content-Type": "application/json", "X-Parity-Debug": "1"},
     )
-    if not response.ok:
-        raise RuntimeError(response.status_code, response.text[:400])
-    return response
+    try:
+        return urllib.request.urlopen(call, timeout=timeout)
+    except urllib.error.HTTPError as error:
+        raise RuntimeError(error.code, error.read(400).decode(errors="replace")) from error
 
 
-def generate(item):
-    import uuid
+def render(question):
+    with request(PORTS["a"], "/v1/chat/completions/render", prompt(question)) as response:
+        return json.load(response)
 
-    index, rendered, prefix = item
+
+def events(response):
+    for line in response:
+        if line.startswith(b"data:"):
+            if line[5:].strip() == b"[DONE]":
+                return
+            event = json.loads(line[5:])
+            if event.get("error"):
+                raise RuntimeError(event["error"])
+            yield event
+    raise ValueError("missing [DONE]")
+
+
+def generate(job):
+    rendered, prefix = job
     body = dict(
         rendered,
         request_id=uuid.uuid4().hex,
@@ -194,20 +200,10 @@ def generate(item):
     body["sampling_params"] = dict(
         body["sampling_params"], max_tokens=320 - len(prefix), temperature=0, ignore_eos=True
     )
-    ids = []
-    with request(8000, "/inference/v1/generate", body) as response:
-        for line in response.iter_lines():
-            if not line.startswith(b"data:"):
-                continue
-            if line[5:].strip() == b"[DONE]":
-                break
-            event = json.loads(line[5:])
-            for choice in event["choices"]:
-                ids.extend(choice["token_ids"])
-        else:
-            raise ValueError("missing [DONE]")
+    with request(PORTS["a"], "/inference/v1/generate", body) as response:
+        ids = [t for event in events(response) for c in event["choices"] for t in c["token_ids"]]
     if len(ids) + len(prefix) != 320:
-        raise ValueError(index, len(ids), len(prefix))
+        raise ValueError("incomplete output", len(ids), len(prefix))
     return ids
 
 
@@ -236,49 +232,59 @@ def summarize(refs, outputs, prefixes):
     }
 
 
-def cache():
-    import requests
-
-    data = requests.get("http://127.0.0.1:8000/metrics", timeout=10).text.splitlines()
-    return {
-        name: sum(
-            float(l.split()[1])
-            for l in data
-            if l.startswith("vllm:prefix_cache_" + name + "_total{")
-        )
-        for name in ("hits", "queries")
-    }
+def metrics(port):
+    with request(port, "/metrics", timeout=10) as response:
+        return response.read().decode()
 
 
-@app.function(image=image, gpu="L4", cpu=4, memory=16384, timeout=7200, scaledown_window=2)
-def compare(invariant, n):
-    import concurrent.futures
-    import hashlib
-
-    with serve(8000, invariant):
-        yield config(8000)
-        inputs = [
-            request(8000, "/v1/chat/completions/render", prompt(i)).json() for i in range(n + 1)
+def cache(port):
+    lines = metrics(port).splitlines()
+    totals = {}
+    for name in ("hits", "queries"):
+        found = [
+            float(line.split()[-1])
+            for line in lines
+            if line.startswith(f"vllm:prefix_cache_{name}_total{{")
         ]
-        warm = generate((n, inputs[n], []))
+        if not found:
+            raise ValueError("no prefix cache counters")
+        totals[name] = sum(found)
+    return totals
+
+
+def lookups(port, before):
+    """What the prefix cache did since `before`. A hit would hide the cost of a resume."""
+    after = cache(port)
+    if after["hits"] != before["hits"]:
+        raise ValueError("replay read a cached prefix", before, after)
+    return {name: after[name] - before[name] for name in after}
+
+
+@app.function(image=image, gpu="L4", cpu=4, memory=16384, timeout=10800, scaledown_window=2)
+def compare(invariant, questions):
+    n = len(questions)
+    with serve(PORTS["a"], invariant):
+        yield config(PORTS["a"])
+        warm = generate((render(WARMUP), []))
         if difference(warm, [warm[0] + 1] + warm[1:]) != 0:
             raise ValueError("mutation missed")
+        inputs = [render(question) for question in questions]
         for concurrency in (1, 8):
             refs = []
             with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
-                cells = [0, 16, 64, 256]
+                # "repeat" is a second uninterrupted run. It shows the noise without a resume.
+                cells = [0, "repeat", 16, 64, 256]
                 if concurrency == 8 and not invariant:
                     cells.append("mixed")
                 for k in cells:
-                    prefixes = [(16, 64, 256)[i % 3] if k == "mixed" else k for i in range(n)]
-                    before = cache()
+                    prefixes = [
+                        {"repeat": 0, "mixed": (16, 64, 256)[i % 3]}.get(k, k) for i in range(n)
+                    ]
+                    before = cache(PORTS["a"])
                     start = time.monotonic()
-                    jobs = [(i, inputs[i], refs[i][: prefixes[i]] if k else []) for i in range(n)]
+                    jobs = [(inputs[i], refs[i][: prefixes[i]] if k else []) for i in range(n)]
                     outputs = list(pool.map(generate, jobs))
                     seconds = time.monotonic() - start
-                    after = cache()
-                    if k and after["hits"] <= before["hits"]:
-                        raise ValueError("no cache reuse", before, after)
                     if not k:
                         refs = outputs
                     yield dict(
@@ -289,8 +295,7 @@ def compare(invariant, n):
                         n=n,
                         wall_s=seconds,
                         tokens_per_s=sum(map(len, outputs)) / seconds,
-                        hits=after["hits"] - before["hits"],
-                        queries=after["queries"] - before["queries"],
+                        **lookups(PORTS["a"], before),
                         **(summarize(refs, outputs, prefixes) if k else {}),
                         digest=hashlib.sha256(json.dumps(outputs).encode()).hexdigest(),
                     )
@@ -299,54 +304,44 @@ def compare(invariant, n):
 @app.function(
     image=image, gpu="L4", cpu=6, memory=24576, timeout=1200, retries=0, scaledown_window=2
 )
-def interrupt(invariant, boundary, index):
-    import signal
-
-    import requests
-
-    with serve(8000, invariant) as a, serve(8001, invariant) as b:
-        setup = [config(8000), config(8001)]
-        body = prompt(index)
-        rendered = request(8000, "/v1/chat/completions/render", body).json()
-        reference = generate((index, rendered, []))
-        os.chmod("/parity-gateway", 0o755)
+def interrupt(invariant, boundary, question):
+    with serve(PORTS["a"], invariant) as a, serve(PORTS["b"], invariant) as b:
+        workers = {"a": a, "b": b}
+        setup = [config(PORTS[key]) for key in workers]
+        reference = generate((render(question), []))
+        before = {key: cache(PORTS[key]) for key in workers}
+        os.chmod(GATEWAY, 0o755)
         gw = subprocess.Popen(
             [
-                "/parity-gateway",
-                "--addr=127.0.0.1:8080",
-                "--replicas=a=http://127.0.0.1:8000,b=http://127.0.0.1:8001",
+                GATEWAY,
+                f"--addr=127.0.0.1:{PORTS['gateway']}",
+                "--replicas=" + ",".join(f"{k}=http://127.0.0.1:{PORTS[k]}" for k in workers),
                 "--output-mode=tokens",
                 "--health-interval=1s",
+                "--shutdown-delay=0s",
             ]
         )
         try:
             for _ in range(60):
-                try:
-                    metrics = requests.get("http://127.0.0.1:8080/metrics", timeout=1).text
-                    if all(f'parity_replica_ready{{replica="{key}"}} 1' in metrics for key in "ab"):
+                with contextlib.suppress(OSError):
+                    ready = metrics(PORTS["gateway"])
+                    if all(f'parity_replica_ready{{replica="{k}"}} 1' in ready for k in workers):
                         break
-                except requests.RequestException:
-                    pass
                 time.sleep(0.2)
             else:
                 raise RuntimeError("two live replicas required")
             ids, usage, victim, last, gap = [], None, None, None, None
-            with request(8080, "/v1/chat/completions", body) as stream:
-                metrics = requests.get("http://127.0.0.1:8080/metrics", timeout=2).text
+            with request(PORTS["gateway"], "/v1/chat/completions", prompt(question)) as stream:
+                started = metrics(PORTS["gateway"])
                 active = [
                     key
-                    for key in "ab"
-                    if f'parity_upstream_attempts_total{{replica="{key}"}} 1\n' in metrics
+                    for key in workers
+                    if f'parity_upstream_attempts_total{{replica="{key}"}} 1\n' in started
                 ]
                 if len(active) != 1:
                     raise RuntimeError("no unambiguous active replica")
-                for line in stream.iter_lines(chunk_size=1):
+                for event in events(stream):
                     now = time.monotonic()
-                    if not line.startswith(b"data:"):
-                        continue
-                    if line[5:].strip() == b"[DONE]":
-                        break
-                    event = json.loads(line[5:])
                     usage = event.get("usage") or usage
                     for choice in event["choices"]:
                         if not choice.get("token_ids"):
@@ -357,37 +352,35 @@ def interrupt(invariant, boundary, index):
                         last = now
                         if len(ids) == boundary:
                             victim = active[0]
-                            os.killpg((a if victim == "a" else b).pid, signal.SIGKILL)
-                else:
-                    raise RuntimeError("incomplete stream")
+                            os.killpg(workers[victim].pid, signal.SIGKILL)
             if victim is None:
                 raise RuntimeError("stream skipped the requested kill boundary")
-            first, second = usage["parity"]["attempts"]
-            killed = (a if victim == "a" else b).wait(timeout=10)
+            killed = workers[victim].wait(timeout=10)
+            attempts = usage["parity"]["attempts"]
             if (
                 killed != -signal.SIGKILL
-                or first["replica"] != victim
-                or second["replica"] == victim
+                or len(attempts) != 2
+                or attempts[0]["replica"] != victim
+                or attempts[1]["replica"] == victim
+                or attempts[1]["start_at"] != boundary
                 or usage["parity"]["failovers"] != 1
-                or second["start_at"] != boundary
                 or usage["completion_tokens"] != 320
                 or len(ids) != 320
                 or gap is None
             ):
                 raise RuntimeError("invalid interruption", usage)
+            survivor = attempts[1]["replica"]
+            matches = ids[:boundary] == reference[:boundary]
             return {
+                "type": "interruption",
                 "setup": setup,
-                "prompt_index": index,
-                "invariant": invariant,
-                "k": boundary,
                 "usage": usage,
                 "client_gap_ms": gap,
                 "killed": killed,
-                "prefix_matches": ids[:boundary] == reference[:boundary],
+                "survivor_cache": lookups(PORTS[survivor], before[survivor]),
+                "prefix_matches": matches,
                 "first_delta": (
-                    difference(reference[boundary:], ids[boundary:])
-                    if ids[:boundary] == reference[:boundary]
-                    else None
+                    difference(reference[boundary:], ids[boundary:]) if matches else None
                 ),
             }
         finally:
@@ -396,26 +389,33 @@ def interrupt(invariant, boundary, index):
 
 
 @app.local_entrypoint()
-def main(
-    mode: str = "probe",
-    invariant: bool = False,
-    n: int = 8,
-    output: str = "",
-    boundary: int = 64,
-    index: int = 0,
-):
+def main(mode: str = "probe", invariant: bool = False, n: int = 1, output: str = ""):
     if mode == "probe":
         print(json.dumps(probe.remote()))
         return
-    if mode == "interrupt":
-        if boundary not in (16, 64, 256) or not 0 <= index < 200:
-            raise ValueError("choose boundary 16, 64 or 256 and index 0 through 199")
-        with Path(output).open("x") as f:
-            print(json.dumps(interrupt.remote(invariant, boundary, index)), file=f)
-        return
-    if mode != "compare" or n not in (8, 200):
-        raise ValueError("choose compare with n=8 or 200")
+    if n not in {"compare": (8, 200), "interrupt": (1, 10)}.get(mode, ()):
+        raise ValueError("choose compare with n=8 or 200, or interrupt with n=1 or 10")
+    from evidence import header
+
+    questions = Path(__file__).with_name("prompts.txt").read_text().splitlines()[:n]
+    first = header(experiment="E3", mode=mode, image=IMAGE, revision=REV)
     with Path(output).open("x") as f:
-        for row in compare.remote_gen(invariant, n):
+
+        def write(row):
             print(json.dumps(row), file=f, flush=True)
-            print(row["type"], row.get("concurrency"), row.get("k"), row.get("wall_s"), flush=True)
+
+        write(first)
+        if mode == "compare":
+            for row in compare.remote_gen(invariant, questions):
+                write(row)
+                print(row["type"], row.get("concurrency"), row.get("k"), row.get("wall_s"))
+            return
+        for boundary in (16, 64, 256):
+            for index, question in enumerate(questions):
+                trial = {"invariant": invariant, "k": boundary, "prompt_index": index}
+                try:
+                    row = interrupt.remote(invariant, boundary, question)
+                except (OSError, RuntimeError, ValueError) as error:
+                    row = {"type": "rejected", "error": repr(error)}
+                write({**trial, **row})
+                print(row["type"], boundary, index, row.get("client_gap_ms"))
