@@ -14,14 +14,11 @@ What Parity promises a client, under which conditions, and what it does not prom
 
 ## Text after a resume
 
-These checks require `--verify-splice=true`, matching tokenizers and a working `/detokenize`. They assume vLLM releases complete characters, flushes delayed text on a normal finish and uses single-token special names of the form `<...>` or `[...]` without whitespace. Stop strings, excluded stop tokens, skipped special tokens and an incomplete final character contribute no visible text. With `skip_special_tokens=false`, names are literal. With one token per event, vLLM can regenerate any unfinished character from the last committed boundary.
+Verification requires `--verify-splice=true`, matching tokenizers and a working `/v1/completions/derender`. The engine applies its own rules for special tokens. A literal name stays visible even next to a skipped token with the same name. Unfinished characters remain buffered, and excluded stop tokens contribute no text.
 
-The endpoint has no special-token flag. Two cases can be ambiguous:
+The gateway rejects a decode that contradicts the accepted prefix or, during split-character repair, cannot explain the replica's nonempty text. A failed or malformed call also ends the attempt. A false decode that contradicts neither source cannot be detected. In particular a silent replica gives no independent check on a new delta. At a clean boundary or once the replica catches up, the gateway trusts its normal text stream.
 
-- A grouped event can commit a trailing name without releasing it. The name could be skipped or it could be delayed literal text, even if the same spelling appeared earlier. The gateway fails the attempt when it cannot tell. A decoder that delays complete text can create this ambiguity even with one token per event.
-- At a split character, a slow decoder can drop enough characters to hide a whole name. If keeping and skipping it both explain the continuation, the gateway can fail the attempt. A skipped name between bytes can be removed before decoding the bytes together.
-
-An unavailable or malformed decode, a text conflict, or 32 consecutive incomplete token boundaries also fails verification. If the budget runs out, the client receives an error after the verified prefix. The gateway cannot detect a tokenizer that consistently returns a false decode agreeing with the stream.
+If every available replica has failed this request, the gateway can wait up to `PickWait` for one to pass its health check. The request deadline still applies. If no replica recovers, the client receives an error.
 
 ## Not promised
 

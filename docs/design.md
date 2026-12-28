@@ -43,17 +43,15 @@ With one token per event, a failure leaves a clean boundary. A grouped event can
 
 ## Splice-time verification
 
-With verification enabled, each new replica decodes the committed IDs in parallel with prefill. The gateway waits for the result before accepting any new tokens, text or finish. It asks `/detokenize` for the last four prompt tokens and for that tail followed by the output IDs, then removes the decoded tail. This preserves leading spaces. If the tail contains U+FFFD or does not match, the gateway decodes the output alone. The response must supply a string `prompt` and no error.
+With verification enabled, the gateway sends the committed output IDs to `POST /v1/completions/derender` on the new replica while it prefills the resume prompt. The first call includes up to 16 tokens from the end of the original prompt. The completion request carries the rendered values of `skip_special_tokens` and `spaces_between_special_tokens` when set. The tokenizer can distinguish a special token from ordinary text with the same spelling.
 
-The gateway compares the result with the text already accepted, including text buffered by the stop matcher. A complete missing suffix goes through the same matcher before the next replica's text. A mismatch fails the attempt, except for a tokenizer that removes a space before a period. A trailing U+FFFD calls for the split-character check below.
-
-The endpoint always includes special tokens. Unless `skip_special_tokens` is false, the gateway checks suspected names such as `<|im_start|>` against individual token decodes cached for this attempt. Only a single token can be special. A name made of several tokens stays literal, as does a name present in the streamed text at its position. The gateway decodes the retained IDs together so bytes separated by a skipped token can form one character. See [the ambiguity limits](guarantees.md#text-after-a-resume).
+Before processing the first event, the gateway checks that the returned text starts with the text already accepted, including text buffered by the stop matcher. A missing suffix goes through the same matcher. A contradiction, malformed response or failed call ends the attempt. If the decode window ends at a complete character, verification is finished. Even a long continuation then needs only one call.
 
 ### Resuming inside a character
 
-A fast vLLM v0.34.0 decoder primes its prefix from the entire prompt. If that ends inside a character, the first emission can repeat the whole prompt. A slow decoder counts characters in that prefix and can omit the completed character. A corrected decoder can send the continuation directly. The gateway compares these readings against the decoded output and sends only the prefix they share. For repeated characters, a later event may settle which reading fits.
+When `len(prev_token_ids) > read_offset`, the window still holds part of a character. For each subsequent event the gateway sends just the new IDs and the preceding `stream_state`. It omits a final stop token unless `include_stop_str_in_output` is set. The client receives the complete characters returned by derender, even when the replica sends no text.
 
-Every resumed text event and the final event, even an empty one, must agree with the decode of all IDs so far. A delayed stream may lag the decode until the finish. The gateway backs up to the last complete token boundary, with a limit of 32 probes, and excludes a final stop token unless `include_stop_str_in_output` is set. At finish the decoded continuation must be accounted for in full. A failed check abandons the attempt under the usual splice budget.
+The gateway compares the replica's accumulated text with prefixes of the decoded continuation. A fast decoder can repeat the prompt, so its text may end with the accepted text followed by such a prefix. A slow decoder can omit characters, so a prefix may instead end with the replica's text. If nonempty replica text fits neither reading, the attempt fails before that event reaches the client. If only the full continuation fits, the gateway returns to the replica's text on the next event. While several prefixes fit, as with repeated emoji, or the replica stays silent, the gateway continues using derender.
 
 ## Failure detection
 
@@ -71,6 +69,8 @@ Every resumed text event and the final event, even an empty one, must agree with
 | HTTP 4xx | — | returned to the client | — |
 
 The **stall timeout** is 10× the replica's inter-token p99 (rolling 512 gaps), clamped to `[--stall-min, --stall-max]` (100 ms – 2 s), and `--stall-max` until 32 gaps have been seen. The first token has `--first-token-timeout` (30 s) from dispatch, response headers included, since prefill of a long prompt is not a stall. The watchdog runs only while the reader is waiting on the network, not while the session is blocked writing to a slow client, so client backpressure cannot cause a false stall.
+
+**Recovery.** Before reusing a replica that failed this request, the gateway requires HTTP 200 from `/health`. A failed probe releases the lease. The gateway waits 50 ms and picks again within the same `PickWait` (two seconds by default) and request deadline. Probes consume no attempt budget. Replicas that have yet to fail this request receive no extra probe.
 
 **Budgets.** At most `--max-retries` (2) retries before the first committed token and `--max-splices` (2) splices after it. Zero turns either off. A structured output gets no splice, because vLLM would start its grammar again and a second document would follow the first part. A spent budget ends the stream with an SSE error event (or an HTTP error if nothing was sent). So does a failure after the last allowed token, because whether the engine meant `stop` or `length` is then unknown. Nothing is resent after a normal end. A stream on a draining replica stays there if its budget is spent or no other replica is up.
 
