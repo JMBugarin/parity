@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -901,10 +902,25 @@ func TestRequestDuringARestart(t *testing.T) {
 			}})
 			g.up = upstream.New(upstream.Options{Transport: d})
 			g.engine = splice.NewEngine(splice.Config{MaxRetries: 2, MaxSplices: 2}, g.up, g.pool, nil, nil)
+			var logs bytes.Buffer
+			g.log = slog.New(slog.NewJSONHandler(&logs, nil))
 			d.start = time.Now()
-			x := ask(g)
+			x := ask(g, "X-Request-Id", "test-outage")
 			elapsed := time.Since(d.start)
 			g.engine.Wait()
+			lines := strings.Split(strings.TrimSpace(logs.String()), "\n")
+			if len(lines) != 2 {
+				t.Fatalf("want two failures, got %s", logs.String())
+			}
+			for _, line := range lines {
+				var event struct {
+					Request, Replica, Stage, Reason string
+					Started                         int64 `json:"started_ns"`
+				}
+				if json.Unmarshal([]byte(line), &event) != nil || event.Request != "test-outage" || event.Replica != "a" || event.Started < d.start.UnixNano() || event.Reason == "" || (event.Stage == "render") != (stage == "render") {
+					t.Error(line)
+				}
+			}
 			checkReleased(t, g.pool)
 			if !d.recovered.Load() || elapsed < 1900*time.Millisecond || elapsed > 2500*time.Millisecond || stage != "resume" && x.Status != 503 || stage == "resume" && (x.Text != "ab" || x.Error == "") {
 				t.Errorf("elapsed=%v status=%d text=%q error=%q", elapsed, x.Status, x.Text, x.Error)

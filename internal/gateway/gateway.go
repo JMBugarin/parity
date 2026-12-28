@@ -265,15 +265,6 @@ func (g *Gateway) handleChat(w http.ResponseWriter, r *http.Request) {
 		g.reject(w, span, http.StatusBadRequest, "parity does not support beam search")
 		return
 	}
-	if g.cfg.Mode == "passthrough" {
-		n := 1
-		if cr.N != nil {
-			n = *cr.N
-		}
-		g.passthrough(ctx, w, r, body, span, n)
-		return
-	}
-
 	// Two calls can share a client's ID. Replicas get one that is unique, so
 	// an abort can only reach the call it was meant for.
 	id, session := r.Header.Get("X-Request-Id"), newID()
@@ -283,9 +274,18 @@ func (g *Gateway) handleChat(w http.ResponseWriter, r *http.Request) {
 		session = id + "-" + session
 	}
 	span.SetAttributes(attribute.String("parity.request_id", id), attribute.String("parity.session_id", session))
+	if g.cfg.Mode == "passthrough" {
+		n := 1
+		if cr.N != nil {
+			n = *cr.N
+		}
+		g.passthrough(ctx, w, r, body, span, n, id)
+		return
+	}
+
 	fwd := g.forwardHeaders(r)
 	var waited time.Duration
-	rendered, code, err := g.render(ctx, fields, fwd, session, &waited)
+	rendered, code, err := g.render(ctx, fields, fwd, session, id, &waited)
 	if err != nil {
 		if !g.expired(ctx, w, span) {
 			g.reject(w, span, code, err.Error())
@@ -303,7 +303,8 @@ func (g *Gateway) handleChat(w http.ResponseWriter, r *http.Request) {
 		model = cr.Model
 	}
 	req := &splice.Request{
-		ID: session, RenderWait: waited,
+		OnFailure: func(at time.Time, replica, reason string) { g.failedAttempt(id, at, replica, "generate", reason) },
+		ID:        session, RenderWait: waited,
 		Rendered:    rendered,
 		Model:       model,
 		Stops:       rendered.Stops(),
@@ -387,9 +388,16 @@ func (g *Gateway) reject(w http.ResponseWriter, span trace.Span, code int, msg s
 	writeError(w, code, msg)
 }
 
+// Log bounded error categories only. Upstream error bodies may echo user data.
+func (g *Gateway) failedAttempt(id string, started time.Time, replica, stage, reason string) {
+	if g.log != nil {
+		g.log.Warn("attempt failed", "request", id, "started_ns", started.UnixNano(), "replica", replica, "stage", stage, "reason", reason)
+	}
+}
+
 // render applies the chat template once, on any replica, retrying on
 // another replica if one is down.
-func (g *Gateway) render(ctx context.Context, m map[string]json.RawMessage, fwd http.Header, id string, waited *time.Duration) (*upstream.Rendered, int, error) {
+func (g *Gateway) render(ctx context.Context, m map[string]json.RawMessage, fwd http.Header, session, id string, waited *time.Duration) (*upstream.Rendered, int, error) {
 	m["stream"] = json.RawMessage("false")
 	delete(m, "stream_options")
 	delete(m, "return_token_ids")
@@ -397,7 +405,7 @@ func (g *Gateway) render(ctx context.Context, m map[string]json.RawMessage, fwd 
 	ctx, span := g.tracer.Start(ctx, "render")
 	defer span.End()
 	hdr := fwd.Clone()
-	hdr.Set("X-Request-Id", id)
+	hdr.Set("X-Request-Id", session)
 	var failed []string
 	var lastErr error
 	for i := 0; i <= g.cfg.RenderRetries; i++ {
@@ -406,6 +414,7 @@ func (g *Gateway) render(ctx context.Context, m map[string]json.RawMessage, fwd 
 			return nil, http.StatusServiceUnavailable, err
 		}
 		span.SetAttributes(attribute.String("parity.replica", l.Name()))
+		started := time.Now()
 		rd, err := g.up.Render(ctx, l.URL(), rb, hdr)
 		l.Release()
 		if err == nil {
@@ -413,7 +422,12 @@ func (g *Gateway) render(ctx context.Context, m map[string]json.RawMessage, fwd 
 		}
 		lastErr = err
 		var ue *upstream.Error
-		if errors.As(err, &ue) && !ue.Retryable() {
+		reason := "render"
+		if errors.As(err, &ue) {
+			reason = string(ue.Kind)
+		}
+		g.failedAttempt(id, started, l.Name(), "render", reason)
+		if ue != nil && !ue.Retryable() {
 			code := ue.Status
 			if code == 0 {
 				code = http.StatusBadGateway

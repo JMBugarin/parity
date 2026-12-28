@@ -192,6 +192,7 @@ func (e *Engine) Readers() int64 { return e.inflight.Load() }
 
 // Request is one client request after rendering.
 type Request struct {
+	OnFailure   func(started time.Time, replica, reason string)
 	RenderWait  time.Duration // Time spent picking replicas before generation.
 	ID          string
 	Rendered    *upstream.Rendered
@@ -263,19 +264,20 @@ type event struct {
 }
 
 type attempt struct {
-	n         int
-	lease     Lease
-	engineID  string
-	ctx       context.Context
-	cancel    context.CancelFunc
-	abandoned chan struct{}
-	once      sync.Once
-	stalled   atomic.Bool
-	span      trace.Span
-	startAt   int
-	tokens    int
-	firstAt   time.Time
-	lastAt    time.Time
+	dispatched time.Time
+	n          int
+	lease      Lease
+	engineID   string
+	ctx        context.Context
+	cancel     context.CancelFunc
+	abandoned  chan struct{}
+	once       sync.Once
+	stalled    atomic.Bool
+	span       trace.Span
+	startAt    int
+	tokens     int
+	firstAt    time.Time
+	lastAt     time.Time
 
 	verify chan verdict
 	cut    *cut
@@ -511,6 +513,7 @@ func (s *session) start(lease Lease) (*attempt, error) {
 		a.stalled.Store(true)
 		a.cancel()
 	})
+	a.dispatched = time.Now()
 	stream, err := s.e.up.Generate(actx, lease.URL(), body, hdr)
 	if err != nil {
 		watchdog.Stop()
@@ -826,6 +829,9 @@ func (s *session) endAttempt(a *attempt, end string) {
 	a.span.SetAttributes(attribute.String("parity.end", end), attribute.Int("parity.tokens", a.tokens))
 	if !ended(end) && end != "stop_string" {
 		a.span.SetStatus(codes.Error, end)
+		if s.req.OnFailure != nil {
+			s.req.OnFailure(a.dispatched, a.lease.Name(), end)
+		}
 	}
 	a.span.End()
 	if mut == MutNoFence {

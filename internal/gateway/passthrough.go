@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -24,7 +25,7 @@ import (
 // /v1/chat/completions and relays the SSE events as they arrive. It retries
 // on another replica only before the first byte, which is what a plain
 // load balancer can do; a replica dying mid-stream breaks the client stream.
-func (g *Gateway) passthrough(ctx context.Context, w http.ResponseWriter, r *http.Request, body []byte, span trace.Span, n int) {
+func (g *Gateway) passthrough(ctx context.Context, w http.ResponseWriter, r *http.Request, body []byte, span trace.Span, n int, id string) {
 	var failed []string
 	for attempt := 0; attempt <= g.cfg.RenderRetries; attempt++ {
 		l, err := g.pick(ctx, failed)
@@ -41,6 +42,7 @@ func (g *Gateway) passthrough(ctx context.Context, w http.ResponseWriter, r *htt
 			req.Header[k] = v
 		}
 		propagation.TraceContext{}.Inject(ctx, propagation.HeaderCarrier(req.Header))
+		started := time.Now()
 		resp, err := g.passClient().Do(req)
 		if err != nil || resp.StatusCode >= 500 {
 			if resp != nil {
@@ -50,12 +52,17 @@ func (g *Gateway) passthrough(ctx context.Context, w http.ResponseWriter, r *htt
 				l.Release()
 				return
 			}
+			reason := "connect"
+			if resp != nil {
+				reason = strconv.Itoa(resp.StatusCode)
+			}
+			g.failedAttempt(id, started, l.Name(), "passthrough", reason)
 			l.Fail("connect")
 			l.Release()
 			failed = append(failed, l.Name())
 			continue
 		}
-		g.relay(ctx, w, resp, span, n)
+		g.relay(ctx, w, resp, span, n, func(reason string) { g.failedAttempt(id, started, l.Name(), "passthrough", reason) })
 		l.Release()
 		return
 	}
@@ -64,7 +71,7 @@ func (g *Gateway) passthrough(ctx context.Context, w http.ResponseWriter, r *htt
 
 func (g *Gateway) passClient() *http.Client { return &http.Client{Transport: g.passTransport} }
 
-func (g *Gateway) relay(ctx context.Context, w http.ResponseWriter, resp *http.Response, span trace.Span, n int) {
+func (g *Gateway) relay(ctx context.Context, w http.ResponseWriter, resp *http.Response, span trace.Span, n int, failedAttempt func(string)) {
 	defer resp.Body.Close()
 	for k, v := range resp.Header {
 		if k == "Content-Length" || k == "Transfer-Encoding" || k == "Connection" {
@@ -75,6 +82,7 @@ func (g *Gateway) relay(ctx context.Context, w http.ResponseWriter, resp *http.R
 	w.WriteHeader(resp.StatusCode)
 	if !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
 		if _, err := io.Copy(w, resp.Body); err != nil {
+			failedAttempt("read")
 			span.SetStatus(codes.Error, err.Error())
 			g.metrics.Requests.WithLabelValues("error", "502").Inc()
 			return
@@ -120,6 +128,7 @@ func (g *Gateway) relay(ctx context.Context, w http.ResponseWriter, resp *http.R
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		code, msg = http.StatusGatewayTimeout, splice.ErrDeadline.Error()
 	}
+	failedAttempt("incomplete")
 	span.SetStatus(codes.Error, msg)
 	g.metrics.Requests.WithLabelValues("error", strconv.Itoa(code)).Inc()
 	if !failed {
