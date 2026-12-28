@@ -97,18 +97,35 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(short["errors"], {"HTTP 503": short["failed"]})
         self.assertIn(f"All {short['failed']} failures were HTTP 503", doc)
         shown = sum(rolling.explained(r) for r in runs)
-        self.assertIn(f"Discovery explains {shown} of {late} long pauses", doc)
-        draining = 0
+        self.assertIn(f"All {shown} requests completed", doc)
+        draining = stale = 0
         for r in runs:
             rejected = {rid for rid, _, at, ip, stage, reason in r["attempts"]
                         if stage == "generate" and reason == "5xx" and at < r["stopped"][ip]}
+            old = set(r["events"][0]["old"])
+            new = [at for ip, at in r["listening"].items() if ip not in old]
+            self.assertEqual(len(new), 2)
             for i, request in enumerate(r["requests"]):
+                rid = f"{r['origin_ns']}-{i}"
                 if request[5]:
-                    self.assertIn(f"{r['origin_ns']}-{i}", rejected)
-                if request[3] > 10**8 and f"{r['origin_ns']}-{i}" in rejected:
-                    draining += 1
+                    self.assertIn(rid, rejected)
+                if request[3] <= 10**8:
+                    continue
+                draining += rid in rejected
+                calls = [(gateway, at) for name, gateway, at, *_ in r["attempts"] if name == rid]
+                stale += bool(calls)
+                for gateway, at in calls:
+                    known = [ips for when, ips in r["changes"][gateway] if when <= at][-1]
+                    self.assertEqual(set(known), old)
+                    self.assertLess(max(new), r["origin_ns"] + request[1])
+                if not calls:
+                    end = r["origin_ns"] + r["pause_ends"][str(i)]
+                    self.assertTrue(any(0 <= end - when < 5e6 for c in r["changes"].values() for when, _ in c))
+        self.assertIn(f"In {stale} of the {late} long pauses", doc)
+        self.assertIn(f"The other {late - stale} pauses have no failed call", doc)
+        self.assertIn(f"For {shown} of the {stale}, the log shows every step", doc)
         self.assertIn(f"Another {draining} requests reached an engine", doc)
-        self.assertIn(f"For {late - shown - draining} the cause is unconfirmed", doc)
+        self.assertEqual(stale - shown - draining, 1)
         self.assertGreater(control["failed"], 0)
         self.assertIn(f"{control['failed']} of {control['attempted']:,} streams failed: {rolling.failures(control)}", doc)
         self.assertEqual("had the same error" in doc, control["errors"]["HTTP 502"] > 0)
