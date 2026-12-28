@@ -37,42 +37,25 @@ Response headers are delayed until the first committed output, so a request that
 
 ## The commit rule
 
-vLLM's text mode releases text only at token boundaries where the decoded string is complete: a token that ends inside a multi-byte character streams with `text: ""`, and the character arrives with the token that completes it (`docs/evidence/M0`). So:
+vLLM releases text at token boundaries. An event with no text can carry the first bytes of a character. The gateway holds its IDs as **tentative** until text arrives or the stream ends normally. On failure it discards tentative IDs so the next replica regenerates them. An event that releases text commits the whole group, including any tentative IDs. The client sees those IDs, usage counts them and the next prompt includes them.
 
-- A token whose chunk carries text is fully reflected in the text sent. It is **committed**: sent to the client (with its ID), counted in usage, and part of any resume prompt.
-- A token whose chunk has no text is **tentative**. It is held until a later chunk carries text, or the stream ends normally.
-- On a failure, which includes a `finish_reason` of `abort` or `error`, tentative tokens are dropped. The resume prompt ends on a clean character boundary, and the new replica regenerates the dropped tokens.
-
-This matters because of what vLLM v0.34.0 does with a prompt that ends mid-character: its detokenizer primes `DecodeStream` with the whole prompt in one step, and when that step ends in U+FFFD it never sets the prefix, so the first emission after it is the decode of the **entire prompt**. A naive splice (commit every token on arrival) leaks the prompt into the client stream whenever a failure lands inside 🦊 or 日本. detsim reproduces this detokenizer, and the `naive-text` mutation shows the checker catching it.
+With one token per event, a failure leaves a clean boundary. A grouped event can contain both the last complete character and the start of the next one. For example, the IDs for `a`, the first byte of `é` and a skipped special token can arrive together with just `a`. A resume must recover `é` without sending a replacement character or repeating the prompt.
 
 ## Splice-time verification
 
-The commit rule rests on an engine property. To keep the gateway safe against engines that hold text back for other reasons (vLLM does for engine-side stop strings), every splice checks the text with the new replica's `/detokenize`:
+With verification enabled, the gateway sends the committed output IDs to `POST /v1/completions/derender` on the new replica while it prefills the resume prompt. The first call includes up to 16 tokens from the end of the original prompt. The completion request carries the rendered values of `skip_special_tokens` and `spaces_between_special_tokens` when set. The tokenizer can distinguish a special token from ordinary text with the same spelling.
 
-- decode(prompt tail ++ committed) − decode(prompt tail) is compared with the text already accepted. The prompt tail gives tokenizers that drop a leading space at sequence start the same context they have mid-stream.
-- **Equal**: nothing to do. This is the normal case on vLLM.
-- **Longer, same prefix**: the old replica held text it never sent. The missing suffix is emitted (through the stop matcher) before the new replica's first text, without the names of special tokens.
-- **Ends in U+FFFD**: the resume prompt ends inside a character (possible with multi-token chunks). See below.
-- **Conflict**: counted in `parity_continuity_violations_total{kind="text_conflict"}`. The engine's text is used as is, unless the resume prompt also ends inside a character. Then the attempt fails.
-- **No answer**: the attempt fails. A resume point that was not checked could put the prompt into the client's stream. An engine without `/detokenize` needs `--verify-splice=false`, which is safe only if it sends one token per event.
-
-`/detokenize` does not skip special tokens, while streamed text does. So the comparison leaves out names of the form `<...>` and `[...]` if the texts only match without them, and never adds such a name as held text. vLLM holds back no other text, because the gateway keeps stop strings to itself.
-
-The check runs concurrently with the new attempt's prefill and is awaited before its first chunk is processed, even if that chunk is only a finish.
+Before processing the first event, the gateway checks that the returned text starts with the text already accepted, including text buffered by the stop matcher. A missing suffix goes through the same matcher. A contradiction, malformed response or failed call ends the attempt. If the decode window ends at a complete character, verification is finished. Even a long continuation then needs only one call.
 
 ### Resuming inside a character
 
-The new replica's own text is wrong at first, in a way that depends on its detokenizer (`docs/evidence/M0`). vLLM's fast one sends the whole prompt before the new text. Its slow one drops the character. So the gateway sends the decode of the tokens instead, and uses the replica's text only to see how much of that decode is out. The replica's text must be one of:
+When `len(prev_token_ids) > read_offset`, the window still holds part of a character. For each subsequent event the gateway sends just the new IDs and the preceding `stream_state`. It omits a final stop token unless `include_stop_str_in_output` is set. The client receives the complete characters returned by derender, even when the replica sends no text.
 
-- the decoded text itself,
-- the whole prompt and then the decoded text,
-- the decoded text without its first characters, at most as many as the prompt has after the text already sent.
+The gateway compares the replica's accumulated text with prefixes of the decoded continuation. A fast decoder can repeat the prompt, so its text may end with the accepted text followed by such a prefix. A slow decoder can omit characters, so a prefix may instead end with the replica's text. If nonempty replica text fits neither reading, the attempt fails before that event reaches the client. If only the full continuation fits, the gateway returns to the replica's text on the next event. While several prefixes fit, as with repeated emoji, or the replica stays silent, the gateway continues using derender.
 
-The decode stops at the last token that ends a character, and it leaves out the stop token unless the request has `include_stop_str_in_output`, because vLLM sends neither.
+## Upstream connections
 
-When a character repeats, several of these can fit, for example one 🦊 out of two. The gateway then sends what all of them share, and the next chunk or the finish decides. Once the replica's place is clear, its text is used as it is. An attempt whose text fits none of these fails, and so does one that finishes with text missing.
-
-The attempt also fails if a special token stands between the text sent and the unfinished character. The decode then cannot show whether its name belongs to the text.
+The gateway retires idle HTTP connections after four seconds. Configure vLLM with at least five seconds of HTTP keep-alive (`VLLM_HTTP_TIMEOUT_KEEP_ALIVE=5` by default in v0.34.0). If a reused socket closes during a request, Go can replay render, derender and abort. The gateway marks these requests internally without sending an idempotency header. It drops forwarded idempotency keys so a transport retry cannot start generation twice after the server receives the request. With the standard transport, the gateway opens a fresh connection for each subsequent generation attempt, which has its own request ID. Custom transports retain their own connection policy.
 
 ## Failure detection
 
@@ -90,6 +73,8 @@ The attempt also fails if a special token stands between the text sent and the u
 | HTTP 4xx | — | returned to the client | — |
 
 The **stall timeout** is 10× the replica's inter-token p99 (rolling 512 gaps), clamped to `[--stall-min, --stall-max]` (100 ms – 2 s), and `--stall-max` until 32 gaps have been seen. The first token has `--first-token-timeout` (30 s) from dispatch, response headers included, since prefill of a long prompt is not a stall. The watchdog runs only while the reader is waiting on the network, not while the session is blocked writing to a slow client, so client backpressure cannot cause a false stall.
+
+**Recovery.** Before reusing a replica that failed this request, the gateway requires HTTP 200 from `/health`. Each probe has a 100 ms timeout. A failed probe releases the lease and moves that replica behind all unprobed candidates, including temporarily ejected ones, for this recovery round. The gateway waits 50 ms and picks again within the same `PickWait` (two seconds by default) and request deadline. Probes consume no attempt budget. Replicas that have yet to fail this request receive no extra probe.
 
 **Budgets.** At most `--max-retries` (2) retries before the first committed token and `--max-splices` (2) splices after it. Zero turns either off. A structured output gets no splice, because vLLM would start its grammar again and a second document would follow the first part. A spent budget ends the stream with an SSE error event (or an HTTP error if nothing was sent). So does a failure after the last allowed token, because whether the engine meant `stop` or `length` is then unknown. Nothing is resent after a normal end. A stream on a draining replica stays there if its budget is spent or no other replica is up.
 

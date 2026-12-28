@@ -31,7 +31,7 @@ func main() {
 		replicasK8s   = flag.String("replicas-k8s", "", "namespace/service:port to watch through EndpointSlices")
 		policy        = flag.String("policy", "least-outstanding", "round-robin or least-outstanding")
 		outputMode    = flag.String("output-mode", "text", "text (vLLM detokenizes) or tokens (placeholder text)")
-		verify        = flag.Bool("verify-splice", true, "check committed text with /detokenize at every splice")
+		verify        = flag.Bool("verify-splice", true, "check committed text with /v1/completions/derender at every splice")
 		maxSplices    = flag.Int("max-splices", 2, "failovers allowed after the first token")
 		maxRetries    = flag.Int("max-retries", 2, "retries allowed before the first token")
 		firstToken    = flag.Duration("first-token-timeout", 30*time.Second, "longest wait for a first token")

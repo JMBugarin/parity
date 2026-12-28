@@ -18,7 +18,7 @@ CI also deletes a Kubernetes pod in the middle of a stream, three times.
 [E1](docs/e1.md) has the protocol.
 
 Against [vLLM v0.34.0 on a CPU](docs/evidence/M1/VERIFICATION.md), the gateway gave the
-same text, token IDs and usage as vLLM's own endpoint in all 620 streams. That test cuts
+same text, token IDs and usage as vLLM's own endpoint in all 730 streams. That test cuts
 the connection after every event of an answer.
 
 In [480 simulated failovers](docs/e2.md), the median client gap at 8,192 tokens fell from
@@ -36,11 +36,13 @@ checks the complete token sequence.
 
 ![Grafana during the 168-request local run](docs/evidence/E1/dashboard.png)
 
+The gateway verifies the committed text on the next replica with `POST /v1/completions/derender`. If a resume splits a UTF-8 character, it uses the returned decoder state until the replica catches up. Before retrying a failed replica, it checks `/health` within the request deadline.
+
 ## Pinned versions
 
 | Component | Version |
 |---|---|
-| vLLM | v0.34.0 (`--enable-scale-out`: `/v1/chat/completions/render`, `/inference/v1/generate`, `/inference/v1/abort_requests`) |
+| vLLM | v0.34.0 (`--enable-scale-out`: `/v1/chat/completions/render`, `/inference/v1/generate`, `/v1/completions/derender`, `/inference/v1/abort_requests`) |
 | llm-d-inference-sim | v1.0.2 |
 | Go | 1.27.4 |
 

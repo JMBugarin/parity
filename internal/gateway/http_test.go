@@ -65,7 +65,11 @@ func TestRequestDeadline(t *testing.T) {
 						<-r.Context().Done()
 					},
 				})
+				start := time.Now()
 				got := ask(g)
+				if time.Since(start) > 250*time.Millisecond {
+					t.Fatal("request exceeded budget")
+				}
 				wantCount(t, g, "error", http.StatusGatewayTimeout)
 				if !afterOutput {
 					if got.Status != http.StatusGatewayTimeout {
@@ -81,12 +85,36 @@ func TestRequestDeadline(t *testing.T) {
 	}
 }
 
+type readDeadlineWriter struct {
+	http.ResponseWriter
+	deadline time.Time
+}
+
+func (w *readDeadlineWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+func (w *readDeadlineWriter) SetReadDeadline(d time.Time) error {
+	w.deadline = d
+	return http.NewResponseController(w.ResponseWriter).SetReadDeadline(d)
+}
+
 func TestDeadlineEndsWithItsRequest(t *testing.T) {
 	const budget = 100 * time.Millisecond
 	g := serve(t, Config{RequestTimeout: budget}, splice.Config{}, replica{rendered: upTo(1), generate: func(w http.ResponseWriter, _ *http.Request) {
 		sendChunk(w, []int{2}, "a", "length")
 	}})
-	srv := httptest.NewServer(g)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tracked := &readDeadlineWriter{ResponseWriter: w}
+		g.ServeHTTP(tracked, r)
+		if !tracked.deadline.IsZero() {
+			t.Error("upload deadline still set")
+		}
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(time.Second))
+		// Keep the handler active while the server watches for a disconnect.
+		select {
+		case <-r.Context().Done():
+			t.Error("completed upload timed out during response")
+		case <-time.After(budget * 3 / 2):
+		}
+	}))
 	defer srv.Close()
 	var conns atomic.Int32
 	client := &http.Client{Transport: &http.Transport{Dial: func(network, addr string) (net.Conn, error) {
@@ -104,7 +132,7 @@ func TestDeadlineEndsWithItsRequest(t *testing.T) {
 		if got.Finish != "length" || !got.Done {
 			t.Fatalf("status %d finish %q malformed %v", got.Status, got.Finish, got.Malformed)
 		}
-		time.Sleep(budget * 3 / 2)
+
 	}
 	if n := conns.Load(); n != 1 {
 		t.Fatalf("the second request used a new connection (%d)", n)
@@ -216,8 +244,12 @@ func TestModels(t *testing.T) {
 	}
 	empty := serve(t, cfg, splice.Config{PickWait: 20 * time.Millisecond}, replica{})
 	empty.pool.Update(nil)
+	start := time.Now()
 	if code := get(empty); code != http.StatusServiceUnavailable {
 		t.Errorf("no replica: %d", code)
+	}
+	if time.Since(start) > 70*time.Millisecond {
+		t.Fatal("pick exceeded budget")
 	}
 }
 
@@ -252,5 +284,105 @@ func TestPassthroughEndings(t *testing.T) {
 				wantCount(t, g, "error", http.StatusBadGateway)
 			}
 		})
+	}
+}
+func TestExtraBody(t *testing.T) {
+	g := serve(t, Config{RequestTimeout: 100 * time.Millisecond}, splice.Config{}, replica{generate: func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, strings.Repeat("x", 32768)) }})
+	done := make(chan struct{})
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { defer close(done); g.ServeHTTP(w, r) }))
+	defer s.Close()
+	c, _ := net.Dial("tcp", s.Listener.Addr().String())
+	defer c.Close()
+	fmt.Fprint(c, "GET /v1/models HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n{")
+	select {
+	case <-done:
+	case <-time.After(450 * time.Millisecond):
+		t.Error("still active")
+	}
+}
+func TestExtraPass(t *testing.T) {
+	for _, bad := range []string{`{"choices":[{"finish_reason":"bogus"}]}`, `{"choices":[{"finish_reason":"stop"}]}` + "\n\ndata: " + `{"choices":[{"delta":{"content":"x"}}]}`} {
+		g := serve(t, Config{Mode: "passthrough"}, splice.Config{}, replica{generate: func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", bad)
+		}})
+		x := ask(g)
+		wantCount(t, g, "error", 502)
+		if x.Error == "" || !x.Done || len(x.Malformed) > 0 {
+			t.Errorf("clean %q text %q malformed %v", x.Finish, x.Text, x.Malformed)
+		}
+	}
+}
+func TestExtraChecker(t *testing.T) {
+	for _, f := range []string{"tool_calls", "stop"} {
+		w := httptest.NewRecorder()
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintf(w, "data: {\"choices\":[{\"finish_reason\":%q}]}\n\n", f)
+		if f == "stop" {
+			io.WriteString(w, "data: {\"error\":{\"code\":500}}\n\n")
+		}
+		io.WriteString(w, "data: [DONE]\n\n")
+		x := checker.Read(w.Result(), time.Now())
+		if vs := checker.Check(x, nil, "", true); (f == "stop" && (len(vs) != 1 || vs[0].Kind != "stream_error")) || (f == "tool_calls" && len(vs) > 0) {
+			t.Errorf("%s: %v", f, vs)
+		}
+	}
+}
+func TestExtraNoIDs(t *testing.T) {
+	g := serve(t, Config{}, splice.Config{}, replica{rendered: upTo(1), generate: func(w http.ResponseWriter, r *http.Request) { sendChunk(w, []int{2}, "a", "length") }})
+	w := httptest.NewRecorder()
+	g.ServeHTTP(w, httptest.NewRequest("POST", chatPath, strings.NewReader(`{"stream":true,"stream_options":{"include_usage":true}}`)))
+	x := checker.Read(w.Result(), time.Now())
+	if vs := checker.Check(x, nil, "", true); len(vs) > 0 || x.Usage == nil || x.Text != "a" {
+		t.Fatal(vs)
+	}
+}
+
+func TestChoiceFinishes(t *testing.T) {
+	const first = `{"choices":[{"index":1,"finish_reason":"tool_calls"}]}`
+	const last = `{"choices":[{"index":0,"finish_reason":"stop"}]}`
+	const usage = `{"choices":[],"usage":{"completion_tokens":1}}`
+	for i, events := range [][]string{{first, last, usage}, {first}, {first, first, last}, {first, last, "{"}, {first, last, `{"choices":[{"index":1,"delta":{"content":"x"}}]}`}} {
+		g := serve(t, Config{Mode: "passthrough"}, splice.Config{}, replica{generate: func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			for _, ev := range events {
+				fmt.Fprintf(w, "data: %s\n\n", ev)
+			}
+			fmt.Fprint(w, "data: [DONE]\n\n")
+		}})
+		w := httptest.NewRecorder()
+		g.ServeHTTP(w, httptest.NewRequest("POST", chatPath, strings.NewReader(`{"n":2,"stream":true}`)))
+		body := w.Body.String()
+		if !strings.HasSuffix(body, "data: [DONE]\n\n") || strings.Contains(body, `"error"`) != (i > 0) || i == 0 && !strings.Contains(body, usage) {
+			t.Errorf("%d: %s", i, body)
+		}
+		if i == 0 {
+			wantCount(t, g, "ok", 200)
+		} else {
+			wantCount(t, g, "error", 502)
+		}
+	}
+}
+
+func TestPassthroughChoiceBounds(t *testing.T) {
+	for _, invalid := range []string{`{}`, `{"choices":[]}`, `{"choices":[{"index":-1,"delta":{}}]}`, `{"choices":[{"index":2,"delta":{}}]}`} {
+		g := serve(t, Config{Mode: "passthrough"}, splice.Config{}, replica{generate: func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprintf(w, "data: %s\n\ndata: %s\n\ndata: [DONE]\n\n", invalid, `{"choices":[{"index":0,"finish_reason":"stop"},{"index":1,"finish_reason":"stop"}]}`)
+		}})
+		w := httptest.NewRecorder()
+		g.ServeHTTP(w, httptest.NewRequest("POST", chatPath, strings.NewReader(`{"stream":true,"n":2}`)))
+		if !strings.Contains(w.Body.String(), `"error"`) || !strings.HasSuffix(w.Body.String(), "data: [DONE]\n\n") {
+			t.Errorf("accepted %s: %s", invalid, w.Body)
+		}
+		wantCount(t, g, "error", 502)
+	}
+	for _, n := range []int{0, -1} {
+		g := serve(t, Config{Mode: "passthrough"}, splice.Config{}, replica{generate: func(w http.ResponseWriter, r *http.Request) { t.Error("invalid n reached upstream") }})
+		w := httptest.NewRecorder()
+		g.ServeHTTP(w, httptest.NewRequest("POST", chatPath, strings.NewReader(fmt.Sprintf(`{"stream":true,"n":%d}`, n))))
+		if w.Code != 400 {
+			t.Errorf("n=%d: %d", n, w.Code)
+		}
 	}
 }

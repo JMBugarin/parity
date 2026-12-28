@@ -96,9 +96,23 @@ class EvidenceTests(unittest.TestCase):
             self.assertIn(f"{total['completed']} of {total['attempted']} streams", doc)
 
     def test_m1(self):
-        streams = re.search(r"(\d+) streams, \d+ retries", (RAW / "M1/live.txt").read_text())[1]
-        self.assertIn(f"in all {streams} streams", README)
+        """Each cut stream gave the answer that vLLM gives without a cut."""
+        def answer(row):
+            a = row["answer"]
+            return a["Text"], a["IDs"], a["Finish"], a["StopReason"], [a["Usage"][k] for k in (
+                "prompt_tokens", "completion_tokens", "total_tokens")]
 
+        records = [r for r in rows("M1/streams.jsonl") if r["case"] != "json"]
+        expected = {r["case"]: answer(r) for r in records if r["plan"] == "reference"}
+        streams = [r for r in records if r["plan"] != "reference"]
+        for r in streams:
+            self.assertEqual(answer(r), expected[r["case"]], (r["case"], r["plan"]))
+        resumes = [a for r in streams for a in r["attempts"] if a["start_at"]]
+        retries = sum(len(r["attempts"]) - 1 for r in streams) - len(resumes)
+        inside = sum(a["inside_character"] for a in resumes)
+        self.assertIn(f"All {len(streams)} streams were equal, with {retries} retries and {len(resumes)} splices. "
+                      f"{inside} of the splices started inside a character.", flat("evidence/M1/VERIFICATION.md"))
+        self.assertIn(f"in all {len(streams)} streams", README)
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,14 +10,13 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"regexp"
+
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -30,9 +29,10 @@ import (
 
 // Upstream is the part of the vLLM client the engine needs.
 type Upstream interface {
+	Health(context.Context, string) error
 	Generate(ctx context.Context, base string, body []byte, hdr http.Header) (*upstream.Stream, error)
 	Abort(ctx context.Context, base string, ids ...string) error
-	Detokenize(ctx context.Context, base, model string, ids []int) (string, error)
+	Derender(context.Context, string, upstream.DerenderRequest) (upstream.DerenderResult, error)
 }
 
 // Lease is a replica held for one attempt.
@@ -49,9 +49,9 @@ type Lease interface {
 	Release()
 }
 
-// Picker chooses replicas. Pick avoids the names in exclude when it can.
+// Picker prefers replicas that have not failed a probe in this round.
 type Picker interface {
-	Pick(ctx context.Context, exclude []string) (Lease, error)
+	PickForAttempt(ctx context.Context, exclude, probed []string) (Lease, error)
 }
 
 // Observer receives events for metrics. Every method must be cheap.
@@ -97,7 +97,7 @@ type Config struct {
 	// OutputMode is "text" (vLLM detokenizes) or "tokens" (the gateway
 	// renders placeholder text, for engines without a tokenizer).
 	OutputMode string
-	// VerifySplice checks the committed text against /detokenize on the
+	// VerifySplice checks the committed text against /v1/completions/derender on the
 	// new replica at every splice. An attempt whose text cannot be checked
 	// is abandoned.
 	VerifySplice bool
@@ -239,17 +239,13 @@ type attempt struct {
 	firstAt   time.Time
 	lastAt    time.Time
 
-	verify     chan verdict
-	verifyDone bool
-	cut        *cut
+	verify chan verdict
+	cut    *cut
 }
 
-// cut is the state of a resume inside a character. It is nil once the replica's
-// text can be used as it is.
 type cut struct {
-	chars int    // in the prompt after the text sent, with replacement characters
-	sent  string // before the resume
-	raw   string // the replica's text since the resume
+	state              json.RawMessage
+	sent, raw, decoded string
 }
 
 func (a *attempt) abandon() {
@@ -264,10 +260,8 @@ func (a *attempt) release() {
 }
 
 type verdict struct {
-	missing  string
-	cut      int
-	conflict bool
-	err      error
+	upstream.DerenderResult
+	err error
 }
 
 type session struct {
@@ -296,9 +290,6 @@ type session struct {
 	lastSendAt time.Time
 	failAt     time.Time
 	resumeGap  bool
-
-	ptMu      sync.Mutex
-	ptailText *string
 }
 
 // Run serves the request, failing over as needed, and returns when the
@@ -363,11 +354,34 @@ func (s *session) run() {
 func (s *session) pick() (Lease, error) {
 	ctx, cancel := context.WithTimeout(s.ctx, s.e.cfg.PickWait)
 	defer cancel()
-	l, err := s.e.picker.Pick(ctx, s.failed)
-	if err != nil {
-		return nil, fmt.Errorf("no replica available: %w", err)
+	var probed []string
+	for {
+		l, err := s.e.picker.PickForAttempt(ctx, s.failed, probed)
+		if err != nil {
+			return nil, fmt.Errorf("no replica available: %w", err)
+		}
+		if !slices.Contains(s.failed, l.Name()) {
+			return l, nil
+		}
+		if slices.Contains(probed, l.Name()) {
+			probed = probed[:0]
+		}
+		probe, stop := context.WithTimeout(ctx, 100*time.Millisecond)
+		err = s.e.up.Health(probe, l.URL())
+		stop()
+		if err == nil {
+			return l, nil
+		}
+		probed = append(probed, l.Name())
+		// A failed probe costs no retry or splice. Release the lease
+		// before sleeping so other requests can pick independently.
+		l.Release()
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("no replica recovered: %w", ctx.Err())
+		case <-time.After(50 * time.Millisecond):
+		}
 	}
-	return l, nil
 }
 
 // gone ends the request because its context did: either the client left or
@@ -471,8 +485,11 @@ func (s *session) start(lease Lease) (*attempt, error) {
 
 	if n > 1 && len(s.committed) > 0 && s.e.cfg.OutputMode == "text" && s.e.cfg.VerifySplice && mut != MutNaiveText {
 		a.verify = make(chan verdict, 1)
-		committed, sent := append([]int(nil), s.committed...), s.text.String()
-		s.e.bg.Go(func() { s.verifyText(a, committed, sent) })
+		committed := slices.Clone(s.committed)
+		s.e.bg.Go(func() {
+			d, err := s.derender(a, committed, nil)
+			a.verify <- verdict{d, err}
+		})
 	}
 
 	hdr := http.Header{}
@@ -620,7 +637,7 @@ func (s *session) canMove() bool {
 	}
 	ctx, cancel := context.WithCancel(s.ctx)
 	cancel()
-	l, err := s.e.picker.Pick(ctx, s.failed)
+	l, err := s.e.picker.PickForAttempt(ctx, s.failed, nil)
 	if err != nil {
 		return false
 	}
@@ -691,9 +708,9 @@ func (s *session) handle(a *attempt, ev event) (done, next bool) {
 		finish = *c.FinishReason
 	}
 	final := ended(finish)
-	if a.verify != nil && !a.verifyDone && (len(ids) > 0 || text != "" || final) {
+	if a.verify != nil && (len(ids) > 0 || text != "" || final) {
 		v := <-a.verify
-		a.verifyDone = true
+		a.verify = nil
 		if err := s.applyVerdict(a, v); err != nil {
 			return s.failover(a, "verify", err), true
 		}
@@ -701,7 +718,7 @@ func (s *session) handle(a *attempt, ev event) (done, next bool) {
 			return true, true
 		}
 	}
-	if a.cut != nil && (text != "" || final) {
+	if a.cut != nil {
 		var err error
 		if text, err = s.repairCut(a, ids, text, finish); err != nil {
 			return s.failover(a, "verify", err), true
@@ -893,182 +910,73 @@ func (s *session) abortAsync(a *attempt, why string) {
 	s.e.bg.Go(func() { s.abortSync(a, why) })
 }
 
-// verifyText compares the text sent so far with the new replica's
-// detokenization of the committed tokens. It finds text an old replica held
-// back and never sent, and resume prompts that end inside a character.
-func (s *session) verifyText(a *attempt, committed []int, sent string) {
-	d, err := s.decodeOutput(a.ctx, a.lease, committed)
-	if err != nil {
-		a.verify <- verdict{err: err}
-		return
-	}
-	a.verify <- judge(d, sent)
+func (s *session) derender(a *attempt, ids []int, state json.RawMessage) (upstream.DerenderResult, error) {
+	return s.e.up.Derender(a.ctx, a.lease.URL(), upstream.DerenderRequest{
+		Model: s.req.Model, RequestID: a.engineID, Prompt: s.prompt, Rendered: s.req.Rendered, IDs: ids, State: state,
+	})
 }
 
-func judge(decoded, sent string) verdict {
-	rest, inside := after(decoded, sent), endsInside(decoded)
-	switch {
-	case inside && len(rest) == 1:
-		return verdict{cut: max(1, utf8.RuneCountInString(rest[0]))}
-	case inside:
-		return verdict{conflict: true, cut: 1}
-	case len(rest) == 0:
-		return verdict{conflict: true}
-	}
-	return verdict{missing: rest[len(rest)-1]}
-}
-
-// special matches the name of a special token, such as <|im_end|>. vLLM leaves
-// it out of the text it streams, but /detokenize does not.
-var special = regexp.MustCompile(`<[^<>\s]+>|\[[^\[\]\s]+\]`)
-
-// after returns what a decoded text has after the text sent. There are two
-// answers if that part has a name which may be a special token or plain text,
-// and none if the texts differ.
-func after(decoded, sent string) []string {
-	rest, ok := strings.CutPrefix(decoded, sent)
-	if !ok {
-		if rest, ok = strings.CutPrefix(special.ReplaceAllString(decoded, ""), sent); !ok {
-			return nil
-		}
-	}
-	if plain := special.ReplaceAllString(rest, ""); plain != rest {
-		return []string{rest, plain}
-	}
-	return []string{rest}
-}
-
-// applyVerdict sends text the old replica held back. It returns an error if
-// the new replica's text cannot be trusted: a resume prompt that ends inside a
-// character makes vLLM send the whole prompt as its first text.
 func (s *session) applyVerdict(a *attempt, v verdict) error {
-	switch {
-	case v.err != nil:
+	if v.err != nil {
 		s.e.obs.Reconciled("verify_error")
 		return fmt.Errorf("could not check the resume point: %w", v.err)
-	case v.conflict:
+	}
+	missing, ok := strings.CutPrefix(v.Text, s.text.String())
+	if !ok {
 		s.e.obs.Reconciled("conflict")
 		s.e.obs.Violation("text_conflict")
-		if v.cut > 0 {
-			return errors.New("resume point is inside a character and its text does not match")
-		}
-	case v.cut > 0:
-		s.e.obs.Reconciled("mid_char")
-		a.cut = &cut{chars: v.cut, sent: s.text.String()}
-	case v.missing != "":
+		return errors.New("resume point does not match committed text")
+	}
+	if missing != "" {
 		s.e.obs.Reconciled("missing_suffix")
 		if mut != MutNoMissingSuffix {
-			s.emit(v.missing, nil)
+			s.emit(missing, nil)
 		}
+	}
+	if v.Inside {
+		s.e.obs.Reconciled("mid_char")
+		a.cut = &cut{state: v.State, sent: s.text.String()}
 	}
 	return nil
 }
 
-// repairCut gives the text to send for a chunk after a resume inside a
-// character. The replica's own text can be wrong there, so it only tells how
-// much of the decoded text is out.
+// A fast decoder may echo the prompt. A slow decoder may omit initial
+// characters. Repeated text can match both a prefix and the whole delta.
+func (c *cut) alignment() (level, valid bool) {
+	if c.raw == "" {
+		return false, true
+	}
+	for j := range c.decoded + "." {
+		part := c.decoded[:j]
+		if strings.HasSuffix(part, c.raw) || strings.HasSuffix(c.raw, c.sent+part) {
+			return j == len(c.decoded), true
+		}
+	}
+	return false, false
+}
+
 func (s *session) repairCut(a *attempt, ids []int, text, finish string) (string, error) {
 	c := a.cut
-	c.raw += text
-	final := ended(finish)
-	all := slices.Concat(s.committed, s.tentative, ids)
-	if finish == "stop" && !s.req.IncludeStop {
-		all = all[:len(all)-1] // vLLM does not send the text of the stop token.
+	if finish == "stop" && !s.req.IncludeStop && len(ids) > 0 {
+		ids = ids[:len(ids)-1]
 	}
-	decoded, err := s.wholeText(a, all)
+	d, err := s.derender(a, ids, c.state)
 	if err != nil {
 		s.e.obs.Reconciled("verify_error")
-		return "", fmt.Errorf("could not repair the resume point: %w", err)
-	}
-	since := s.text.String()[len(c.sent):]
-	var fits []string
-	for _, want := range after(decoded, c.sent) {
-		for _, r := range c.readings(want) {
-			if strings.HasPrefix(r, since) && (r == want || !final) && !slices.Contains(fits, r) {
-				fits = append(fits, r)
-			}
-		}
-	}
-	if len(fits) == 0 || final && len(fits) > 1 {
-		s.e.obs.Violation("text_conflict")
-		return "", errors.New("could not repair the resume point: its text does not match")
-	}
-	if len(fits) == 1 {
-		a.cut = nil
-	}
-	// Send what all readings share. A later chunk or the finish decides.
-	out := fits[0]
-	for _, r := range fits[1:] {
-		for !strings.HasPrefix(r, out) {
-			out = out[:len(out)-1]
-		}
-	}
-	return out[len(since):], nil
-}
-
-// readings returns the parts of want, the decoded text after a resume, that the
-// replica's text can stand for. vLLM's fast detokenizer sends the whole prompt
-// first. The slow one leaves out what the prompt has after the text sent.
-func (c *cut) readings(want string) (out []string) {
-	chars := 0
-	for i := range want + "." {
-		if chars <= c.chars && strings.HasPrefix(want[i:], c.raw) {
-			out = append(out, want[:i+len(c.raw)])
-		}
-		if before, ok := strings.CutSuffix(c.raw, want[:i]); ok && i > 0 && strings.HasSuffix(before, c.sent) {
-			out = append(out, want[:i])
-		}
-		chars++
-	}
-	return out
-}
-
-// wholeText decodes the tokens up to the last one that ends a character, which
-// is how far vLLM sends text. The limit only bounds the calls: one to three are
-// normal.
-func (s *session) wholeText(a *attempt, ids []int) (string, error) {
-	const limit = 32
-	for n := len(ids); n > 0; n-- {
-		if len(ids)-n == limit {
-			return "", fmt.Errorf("the last %d tokens end inside a character", limit)
-		}
-		d, err := s.decodeOutput(a.ctx, a.lease, ids[:n])
-		if err != nil || !endsInside(d) {
-			return d, err
-		}
-	}
-	return "", nil
-}
-
-// endsInside reports whether a decoded text stops inside a character.
-func endsInside(s string) bool { return strings.HasSuffix(s, "\uFFFD") }
-
-// decodeOutput detokenizes output tokens in the context of the prompt's
-// tail, so tokenizers that drop a leading space at the start of a sequence
-// decode the same way they do mid-stream.
-func (s *session) decodeOutput(ctx context.Context, l Lease, out []int) (string, error) {
-	ptail := s.prompt[len(s.prompt)-min(4, len(s.prompt)):]
-	s.ptMu.Lock()
-	pt := s.ptailText
-	s.ptMu.Unlock()
-	if pt == nil {
-		t, err := s.e.up.Detokenize(ctx, l.URL(), s.req.Model, ptail)
-		if err != nil {
-			return "", err
-		}
-		pt = &t
-		s.ptMu.Lock()
-		s.ptailText = pt
-		s.ptMu.Unlock()
-	}
-	full, err := s.e.up.Detokenize(ctx, l.URL(), s.req.Model, append(append([]int(nil), ptail...), out...))
-	if err != nil {
 		return "", err
 	}
-	if strings.HasPrefix(full, *pt) && !strings.Contains(*pt, "\uFFFD") {
-		return full[len(*pt):], nil
+	c.state = d.State
+	c.raw += text
+	c.decoded += d.Text
+	level, ok := c.alignment()
+	if !ok {
+		s.e.obs.Violation("text_conflict")
+		return "", errors.New("resumed text does not match its tokens")
 	}
-	return s.e.up.Detokenize(ctx, l.URL(), s.req.Model, out)
+	if level {
+		a.cut = nil
+	}
+	return d.Text, nil
 }
 
 // placeholder renders tokens as text for engines that return token IDs

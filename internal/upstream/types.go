@@ -1,6 +1,6 @@
 // Package upstream is the gateway's client for vLLM's token-in/token-out
 // API: /v1/chat/completions/render, /inference/v1/generate,
-// /inference/v1/abort_requests and /detokenize.
+// /inference/v1/abort_requests and /v1/completions/derender.
 package upstream
 
 import (

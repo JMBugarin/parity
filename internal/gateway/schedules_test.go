@@ -24,7 +24,7 @@ import (
 type schedule struct {
 	kind   string
 	call   call
-	refuse bool     // Refuse one /detokenize call.
+	refuse bool     // Refuse one derender call.
 	starts []int    // The token at which each attempt must start.
 	ends   []string // How each attempt must end.
 	pieces []string // The text of each token of the uninterrupted answer.
@@ -155,7 +155,7 @@ func TestSchedules(t *testing.T) {
 				var refuse atomic.Int64
 				// Only a stream that must stall may do so, also on a busy computer.
 				calm := cluster(t, func(o *harness.Options) {
-					o.Detsim.RefuseDetokenize = &refuse
+					o.Detsim.RefuseDerender = &refuse
 					o.Stall = balance.StallConfig{Min: 2 * time.Second}
 				})
 				stalls := cluster(t, func(o *harness.Options) {

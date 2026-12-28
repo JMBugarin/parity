@@ -4,7 +4,7 @@ What Parity promises a client, under which conditions, and what it does not prom
 
 | Property | Promise | Conditions | Evidence |
 |---|---|---|---|
-| Continuity | One SSE stream per request, with no lost, duplicated or reordered tokens. The text sent equals the detokenized token IDs sent. | `n = 1`, at most 2 failovers (`--max-splices`), within the request deadline | E1 |
+| Continuity | One SSE stream per request, with no lost, duplicated or reordered tokens. After a verified resume, the text agrees with the visible decode under the rules below. | `n = 1`, at most 2 failovers (`--max-splices`), within the request deadline | E1 |
 | Identity | The resumed stream is byte-identical to the uninterrupted one. | Greedy decoding, no frequency or presence penalties, the same image, flags and attention backend on every replica, batch invariance on. | [M1](evidence/M1/VERIFICATION.md) on a CPU, one request at a time. Not measured on a GPU: [E3](e3.md) has no measurement yet. |
 | Sampled decoding | Continuity only. The continuation is a valid sample, not the same one, because a seeded RNG restarts at the splice. | `temperature > 0` | E1 |
 | Stop strings | Enforced at the gateway, so a stop string that straddles a splice still stops the stream. | Always. Engines get `stop_token_ids` only. | E1 |
@@ -12,10 +12,18 @@ What Parity promises a client, under which conditions, and what it does not prom
 | Usage | `prompt_tokens` is the original prompt and `completion_tokens` counts every token sent. Re-prefilled tokens are reported separately (`usage.parity.reprefill_tokens`). | Always | E1 |
 | Cancellation | A client disconnect aborts the upstream request. A replica abandoned after a stall is aborted before the stream resumes elsewhere. | Best effort if that replica is unreachable | E1 |
 
+## Text after a resume
+
+Verification requires `--verify-splice=true`, matching tokenizers and a working `/v1/completions/derender`. The engine applies its own rules for special tokens. A literal name stays visible even next to a skipped token with the same name. Unfinished characters remain buffered, and excluded stop tokens contribute no text.
+
+The gateway rejects a decode that contradicts the accepted prefix or, during split-character repair, cannot explain the replica's nonempty text. A failed or malformed call also ends the attempt. A false decode that contradicts neither source cannot be detected. In particular a silent replica gives no independent check on a new delta. At a clean boundary or once the replica catches up, the gateway trusts its normal text stream.
+
+If every available replica has failed this request, the gateway can wait up to `PickWait` for one to pass its health check. The request deadline still applies. If no replica recovers, the client receives an error.
+
 ## Not promised
 
 - The client's own connection dropping. There is no `Last-Event-ID` resume.
-- All engines stopping at nearly the same time. A stream has two failovers and the gateway does not wait between them, so it can use both before an engine answers again. [E4](e4.md) tests this with two engines that stop within 2 s.
+- All engines stopping at nearly the same time. A stream waits up to 2 s for one of them to pass its health check. It ends with an error if none does, or if it has used its two failovers. A new request gets an HTTP 502 or 503 if no engine accepts its first call. [E4](e4.md) tests this with two engines that stop within 2 s.
 - A gateway crash. Streams on a gateway that dies are lost; a gateway that is drained finishes them (`--shutdown-grace`).
 - `n > 1`, beam search, logprobs. The gateway rejects these with 400.
 - Parsed tool calls, parsed reasoning, `echo` and `prompt_logprobs`. The gateway returns the model's raw text.
@@ -25,6 +33,6 @@ What Parity promises a client, under which conditions, and what it does not prom
 
 ## Definitions
 
-- **Committed token**: a token whose text the engine has released. Only committed tokens are sent to the client, counted in usage, or included in a resume prompt.
+- **Committed token**: a token in a group released with text or a normal finish. A group can end inside a character. Only committed tokens are sent to the client, counted in usage, or included in a resume prompt.
 - **Splice**: a new attempt on another replica whose prompt is the original prompt followed by the committed tokens, with `max_tokens` reduced by their number.
 - **Retry**: a new attempt before any token is committed. It does not count against the splice budget.

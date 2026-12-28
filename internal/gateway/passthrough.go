@@ -15,6 +15,7 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/JMBugarin/parity/internal/checker"
 	"github.com/JMBugarin/parity/internal/splice"
 	"github.com/JMBugarin/parity/internal/sse"
 )
@@ -23,7 +24,7 @@ import (
 // /v1/chat/completions and relays the SSE events as they arrive. It retries
 // on another replica only before the first byte, which is what a plain
 // load balancer can do; a replica dying mid-stream breaks the client stream.
-func (g *Gateway) passthrough(ctx context.Context, w http.ResponseWriter, r *http.Request, body []byte, span trace.Span) {
+func (g *Gateway) passthrough(ctx context.Context, w http.ResponseWriter, r *http.Request, body []byte, span trace.Span, n int) {
 	var failed []string
 	for attempt := 0; attempt <= g.cfg.RenderRetries; attempt++ {
 		l, err := g.pick(ctx, failed)
@@ -54,7 +55,7 @@ func (g *Gateway) passthrough(ctx context.Context, w http.ResponseWriter, r *htt
 			failed = append(failed, l.Name())
 			continue
 		}
-		g.relay(ctx, w, resp, span)
+		g.relay(ctx, w, resp, span, n)
 		l.Release()
 		return
 	}
@@ -63,7 +64,7 @@ func (g *Gateway) passthrough(ctx context.Context, w http.ResponseWriter, r *htt
 
 func (g *Gateway) passClient() *http.Client { return &http.Client{Transport: g.passTransport} }
 
-func (g *Gateway) relay(ctx context.Context, w http.ResponseWriter, resp *http.Response, span trace.Span) {
+func (g *Gateway) relay(ctx context.Context, w http.ResponseWriter, resp *http.Response, span trace.Span, n int) {
 	defer resp.Body.Close()
 	for k, v := range resp.Header {
 		if k == "Content-Length" || k == "Transfer-Encoding" || k == "Connection" {
@@ -83,25 +84,32 @@ func (g *Gateway) relay(ctx context.Context, w http.ResponseWriter, resp *http.R
 	}
 	rd := sse.NewReader(resp.Body, 0)
 	sw := sse.NewWriter(w)
-	finished, failed := false, false
+	finished := make(map[int]bool)
+	failed := false
 	for {
 		ev, err := rd.Next()
 		if err != nil {
 			break
 		}
 		if bytes.Equal(ev.Data, []byte("[DONE]")) {
-			if finished && !failed {
+			if len(finished) == n && !failed {
 				_ = sw.Write(ev)
 				g.metrics.Requests.WithLabelValues("ok", "200").Inc()
 				return
 			}
 			break
 		}
-		ended, bad := ending(ev.Data)
-		finished, failed = finished || ended, failed || bad
+		valid, reported := validateEvent(ev.Data, n, finished)
+		if !valid {
+			break
+		}
+		failed = reported
 		if err := sw.Write(ev); err != nil {
 			g.metrics.Requests.WithLabelValues("client_cancel", "499").Inc()
 			return
+		}
+		if failed {
+			break
 		}
 	}
 	if errors.Is(ctx.Err(), context.Canceled) {
@@ -121,22 +129,38 @@ func (g *Gateway) relay(ctx context.Context, w http.ResponseWriter, resp *http.R
 	_ = sw.Data([]byte("[DONE]"))
 }
 
-// ending reports whether an event ends the generation normally, and whether it
-// carries an error.
-func ending(data []byte) (finished, failed bool) {
+// Each choice ends independently. Only usage may follow the last finish.
+func validateEvent(data []byte, n int, finished map[int]bool) (valid, reported bool) {
 	var c struct {
 		Choices []struct {
-			FinishReason string `json:"finish_reason"`
+			Index  int            `json:"index"`
+			Finish *string        `json:"finish_reason"`
+			Delta  map[string]any `json:"delta"`
 		} `json:"choices"`
-		Error any `json:"error"`
+		Usage map[string]any `json:"usage"`
+		Error any            `json:"error"`
 	}
-	_ = json.Unmarshal(data, &c)
+	if json.Unmarshal(data, &c) != nil {
+		return false, false
+	}
+	if c.Error != nil {
+		return true, true
+	}
+	if len(c.Choices) == 0 {
+		return c.Usage != nil, false
+	}
 	for _, ch := range c.Choices {
-		switch ch.FinishReason {
-		case "", "abort", "error":
-		default:
-			finished = true
+		if ch.Index < 0 || ch.Index >= n || finished[ch.Index] {
+			return false, false
+		}
+		if ch.Finish != nil {
+			if !checker.ChatFinish(*ch.Finish) {
+				return false, false
+			}
+			finished[ch.Index] = true
+		} else if ch.Delta == nil {
+			return false, false
 		}
 	}
-	return finished, c.Error != nil
+	return true, false
 }

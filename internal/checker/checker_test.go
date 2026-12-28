@@ -150,3 +150,13 @@ func TestRollingAnswer(t *testing.T) {
 		t.Errorf("client.py does not have the answer with %d prompt and %d answer tokens: %s", e.PromptTokens, len(e.IDs), answer)
 	}
 }
+
+func TestRequestedIDsMissing(t *testing.T) {
+	w := httptest.NewRecorder()
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.WriteString("data: " + `{"choices":[{"finish_reason":"tool_calls"}],"usage":{"completion_tokens":1,"total_tokens":1}}` + "\n\ndata: [DONE]\n\n")
+	got := Check(ReadIDs(w.Result(), time.Now()), nil, "", true)
+	if len(got) != 2 || got[0].Kind != "bad_finish" || got[1].Kind != "usage_mismatch" {
+		t.Fatal(got)
+	}
+}

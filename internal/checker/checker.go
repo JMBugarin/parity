@@ -48,20 +48,21 @@ type Piece struct {
 
 // Transcript is everything the client saw.
 type Transcript struct {
-	Status     int
-	Text       string
-	IDs        []int
-	Finish     string
-	StopReason any
-	Usage      *Usage
-	Notes      []string
-	Pieces     []Piece
-	Error      string
-	Done       bool
-	Malformed  []string
-	RoleSent   bool
-	FirstAt    time.Duration
-	Elapsed    time.Duration
+	IDsRequested bool
+	Status       int
+	Text         string
+	IDs          []int
+	Finish       string
+	StopReason   any
+	Usage        *Usage
+	Notes        []string
+	Pieces       []Piece
+	Error        string
+	Done         bool
+	Malformed    []string
+	RoleSent     bool
+	FirstAt      time.Duration
+	Elapsed      time.Duration
 }
 
 // MaxGap is the longest pause between consecutive content chunks, and the
@@ -92,6 +93,13 @@ type streamChunk struct {
 	} `json:"choices"`
 	Usage *Usage          `json:"usage"`
 	Error json.RawMessage `json:"error"`
+}
+
+// ReadIDs records a request for raw generation IDs even if none arrive.
+func ReadIDs(resp *http.Response, start time.Time) *Transcript {
+	t := Read(resp, start)
+	t.IDsRequested = true
+	return t
 }
 
 // Read consumes a streaming response.
@@ -143,7 +151,13 @@ func Read(resp *http.Response, start time.Time) *Transcript {
 				Message string `json:"message"`
 			}
 			_ = json.Unmarshal(c.Error, &e)
-			t.Error = e.Message
+			if e.Message == "" {
+				e.Message = string(c.Error)
+			}
+			if t.Error != "" {
+				t.Error += "\n"
+			}
+			t.Error += e.Message
 			continue
 		}
 		if c.Usage != nil {
@@ -298,7 +312,8 @@ func Check(t *Transcript, want *Expected, decoded string, skipDecode bool) []Vio
 	if !t.Done {
 		add("no_done", "stream ended without [DONE]")
 	}
-	if t.Error == "" && t.Finish != "stop" && t.Finish != "length" && t.Finish != "repetition" {
+	raw := t.IDsRequested || len(t.IDs) > 0 || want != nil || !skipDecode
+	if t.Error == "" && (raw || !ChatFinish(t.Finish)) && t.Finish != "stop" && t.Finish != "length" && t.Finish != "repetition" {
 		add("bad_finish", "finish reason %q", t.Finish)
 	}
 	for _, m := range t.Malformed {
@@ -324,7 +339,7 @@ func Check(t *Transcript, want *Expected, decoded string, skipDecode bool) []Vio
 		add("text_not_decoded_ids", "byte %d: text %q, decoded ids %q", i, clip(t.Text, i), clip(decoded, i))
 	}
 	if t.Usage != nil {
-		if t.Usage.CompletionTokens != len(t.IDs) {
+		if raw && t.Usage.CompletionTokens != len(t.IDs) {
 			add("usage_mismatch", "completion_tokens %d but %d token ids sent", t.Usage.CompletionTokens, len(t.IDs))
 		}
 		if want != nil && want.PromptTokens > 0 && t.Usage.PromptTokens != want.PromptTokens {
@@ -341,4 +356,13 @@ func clip(s string, i int) string {
 	lo := max(0, i-12)
 	hi := min(len(s), i+24)
 	return s[lo:hi]
+}
+
+// ChatFinish includes the chat-only endings returned by passthrough.
+func ChatFinish(reason string) bool {
+	switch reason {
+	case "stop", "length", "repetition", "tool_calls", "function_call", "content_filter":
+		return true
+	}
+	return false
 }
