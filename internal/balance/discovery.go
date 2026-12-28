@@ -76,18 +76,16 @@ func WatchDNS(ctx context.Context, p *Pool, hostport, scheme string, every time.
 	}
 }
 
+// serviceAccount is where Kubernetes puts a pod's credentials.
+var serviceAccount = "/var/run/secrets/kubernetes.io/serviceaccount/"
+
 // WatchEndpointSlices polls the Kubernetes API for a Service's
 // EndpointSlices. Unlike DNS it sees the terminating condition, so a pod in
 // its grace period drains instead of vanishing.
 func WatchEndpointSlices(ctx context.Context, p *Pool, namespace, service, port string, every time.Duration, log *slog.Logger) error {
-	const sa = "/var/run/secrets/kubernetes.io/serviceaccount/"
-	token, err := os.ReadFile(sa + "token")
+	ca, err := os.ReadFile(serviceAccount + "ca.crt")
 	if err != nil {
 		return fmt.Errorf("endpointslice discovery needs a service account: %w", err)
-	}
-	ca, err := os.ReadFile(sa + "ca.crt")
-	if err != nil {
-		return err
 	}
 	pool := x509.NewCertPool()
 	pool.AppendCertsFromPEM(ca)
@@ -99,7 +97,7 @@ func WatchEndpointSlices(ctx context.Context, p *Pool, namespace, service, port 
 	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
-		eps, err := fetchSlices(ctx, hc, u, string(token), port)
+		eps, err := fetchSlices(ctx, hc, u, port)
 		if err != nil && ctx.Err() == nil {
 			log.Warn("endpointslice poll failed", "err", err)
 		}
@@ -139,12 +137,17 @@ type sliceList struct {
 	} `json:"items"`
 }
 
-func fetchSlices(ctx context.Context, hc *http.Client, u, token, port string) ([]Endpoint, error) {
+func fetchSlices(ctx context.Context, hc *http.Client, u, port string) ([]Endpoint, error) {
+	// The kubelet replaces the token before it expires.
+	token, err := os.ReadFile(serviceAccount + "token")
+	if err != nil {
+		return nil, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(token))
+	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(token)))
 	resp, err := hc.Do(req)
 	if err != nil {
 		return nil, err
