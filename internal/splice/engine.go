@@ -49,9 +49,9 @@ type Lease interface {
 	Release()
 }
 
-// Picker chooses replicas. Pick avoids the names in exclude when it can.
+// Picker prefers replicas that have not failed a probe in this round.
 type Picker interface {
-	Pick(ctx context.Context, exclude []string) (Lease, error)
+	PickForAttempt(ctx context.Context, exclude, probed []string) (Lease, error)
 }
 
 // Observer receives events for metrics. Every method must be cheap.
@@ -354,14 +354,25 @@ func (s *session) run() {
 func (s *session) pick() (Lease, error) {
 	ctx, cancel := context.WithTimeout(s.ctx, s.e.cfg.PickWait)
 	defer cancel()
+	var probed []string
 	for {
-		l, err := s.e.picker.Pick(ctx, s.failed)
+		l, err := s.e.picker.PickForAttempt(ctx, s.failed, probed)
 		if err != nil {
 			return nil, fmt.Errorf("no replica available: %w", err)
 		}
-		if !slices.Contains(s.failed, l.Name()) || s.e.up.Health(ctx, l.URL()) == nil {
+		if !slices.Contains(s.failed, l.Name()) {
 			return l, nil
 		}
+		if slices.Contains(probed, l.Name()) {
+			probed = probed[:0]
+		}
+		probe, stop := context.WithTimeout(ctx, 100*time.Millisecond)
+		err = s.e.up.Health(probe, l.URL())
+		stop()
+		if err == nil {
+			return l, nil
+		}
+		probed = append(probed, l.Name())
 		// A failed probe costs no retry or splice. Release the lease
 		// before sleeping so other requests can pick independently.
 		l.Release()
@@ -626,7 +637,7 @@ func (s *session) canMove() bool {
 	}
 	ctx, cancel := context.WithCancel(s.ctx)
 	cancel()
-	l, err := s.e.picker.Pick(ctx, s.failed)
+	l, err := s.e.picker.PickForAttempt(ctx, s.failed, nil)
 	if err != nil {
 		return false
 	}

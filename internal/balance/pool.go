@@ -250,10 +250,16 @@ var ErrNoReplica = errors.New("no eligible replica")
 // request can still finish on the replica that failed it if that replica
 // recovered. It waits for a replica until ctx ends.
 func (p *Pool) Pick(ctx context.Context, exclude []string) (splice.Lease, error) {
+	return p.PickForAttempt(ctx, exclude, nil)
+}
+
+// PickForAttempt tries every eligible replica before repeating a failed
+// health probe, even if an unprobed replica is temporarily ejected.
+func (p *Pool) PickForAttempt(ctx context.Context, exclude, probed []string) (splice.Lease, error) {
 	for {
 		p.mu.RLock()
 		changed := p.changed
-		r := p.choose(exclude)
+		r := p.choose(exclude, probed)
 		p.mu.RUnlock()
 		if r != nil {
 			r.outstanding.Add(1)
@@ -268,12 +274,12 @@ func (p *Pool) Pick(ctx context.Context, exclude []string) (splice.Lease, error)
 	}
 }
 
-func (p *Pool) choose(exclude []string) *Replica {
+func (p *Pool) choose(exclude, probed []string) *Replica {
 	now := time.Now()
 	// Tiers, best first: not excluded and not ejected; excluded but not
 	// ejected; ejected but not excluded; anything ready. Ejection only
 	// steers traffic; it never leaves a request with nowhere to go.
-	var tiers [4][]*Replica
+	var tiers [8][]*Replica
 	for _, r := range p.replicas {
 		if !r.ready.Load() || !r.healthy.Load() || r.isDraining() {
 			continue
@@ -284,6 +290,9 @@ func (p *Pool) choose(exclude []string) *Replica {
 		}
 		if now.UnixNano() < r.ejectUntil.Load() {
 			t += 2
+		}
+		if slices.Contains(probed, r.name) {
+			t += 4
 		}
 		tiers[t] = append(tiers[t], r)
 	}

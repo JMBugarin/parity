@@ -866,6 +866,7 @@ func TestAllEnginesRestart(t *testing.T) {
 	g.engine = splice.NewEngine(splice.Config{MaxSplices: 2, MaxRetries: 2}, g.up, g.pool, nil, nil)
 	defer g.engine.Wait()
 	start := time.Now()
+	defer checkReleased(t, g.pool)
 	if x := ask(g); x.Text != "abcd" {
 		t.Errorf("after %v: text %q, error %q", time.Since(start).Round(time.Millisecond), x.Text, x.Error)
 	}
@@ -886,6 +887,7 @@ func TestRestartPickWait(t *testing.T) {
 		start := time.Now()
 		x := ask(g)
 		elapsed := time.Since(start)
+		checkReleased(t, g.pool)
 		g.engine.Wait()
 		if x.Error == "" || x.Finish != "" || elapsed < 180*time.Millisecond || elapsed > time.Second || before && x.Text != "" || !before && x.Text != "ab" {
 			t.Errorf("before=%v elapsed=%s result=%+v", before, elapsed, x)
