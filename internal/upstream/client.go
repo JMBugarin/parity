@@ -248,12 +248,18 @@ func (c *Client) Detokenize(ctx context.Context, base, model string, ids []int) 
 	}
 	defer resp.Body.Close()
 	var out struct {
-		Prompt string `json:"prompt"`
+		Prompt *string `json:"prompt"`
+		Error  any     `json:"error"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<20)).Decode(&out); err != nil {
+	b, err := io.ReadAll(io.LimitReader(resp.Body, (64<<20)+1))
+	if err != nil {
+		return "", classify(err)
+	}
+	if len(b) > 64<<20 || json.Unmarshal(b, &out) != nil || out.Prompt == nil || out.Error != nil {
+		err = errors.New("invalid detokenize response")
 		return "", &Error{Kind: KindDecode, Err: err}
 	}
-	return out.Prompt, nil
+	return *out.Prompt, nil
 }
 
 // Models fetches GET /v1/models.

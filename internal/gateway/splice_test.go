@@ -339,7 +339,26 @@ func TestSpecialTokenNearACut(t *testing.T) {
 					}
 					sendChunk(w, []int{4, 5, 6}, text, "length")
 				},
-				detokenize: func(ids []int) string { return map[int]string{1: "P", 3: c.prompt, 6: c.all}[len(ids)] },
+				detokenize: func(ids []int) string {
+					specialID := 5
+					if c.name == "special before" {
+						specialID = 2
+					}
+					if len(ids) == 1 && ids[0] == specialID {
+						return "<x>"
+					}
+					if !slices.Contains(ids, specialID) {
+						switch len(ids) {
+						case 2:
+							if specialID == 2 {
+								return "Pb\uFFFD"
+							}
+						case 5:
+							return strings.ReplaceAll(c.all, "<x>", "")
+						}
+					}
+					return map[int]string{1: "P", 3: c.prompt, 6: c.all}[len(ids)]
+				},
 			}))
 			if !c.ok {
 				if got.Error == "" || got.Text != "b" {
@@ -354,15 +373,15 @@ func TestSpecialTokenNearACut(t *testing.T) {
 	}
 }
 
-// The gateway asks for decodes only until the replica's place is clear, and
-// gives up on a model that writes bytes which never end a character.
+// Each resumed emission needs one decode. Backtracking over a token sequence
+// that never completes a character must also be bounded.
 func TestRepairAsksForFewDecodes(t *testing.T) {
 	for _, c := range []struct {
 		name, text, decoded string
 		most                int32
 		ok                  bool
 	}{
-		{"whole characters", "x", "Pb🦊", 5, true},
+		{"whole characters", "x", "Pb🦊", 202, true},
 		{"endless character", "", "Pb\uFFFD", 40, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -389,7 +408,7 @@ func TestRepairAsksForFewDecodes(t *testing.T) {
 					case 3:
 						return "Pb\uFFFD"
 					}
-					return c.decoded
+					return c.decoded + strings.Repeat(c.text, len(ids)-4)
 				},
 			}))
 			if (got.Error == "") != c.ok || !strings.HasPrefix(got.Text, "b") || calls.Load() > c.most {
@@ -410,14 +429,16 @@ func TestSpecialTokenIsNotHeldText(t *testing.T) {
 			sendChunk(w, []int{4, 5}, "b", "stop")
 		},
 		detokenize: func(ids []int) string {
-			if len(ids) > 1 {
-				return "Pa<|x|>"
+			var b strings.Builder
+			for _, id := range ids {
+				b.WriteString(map[int]string{1: "P", 2: "a", 3: "<|x|>", 4: "b"}[id])
 			}
-			return "P"
+			return b.String()
 		},
 	}))
-	if vs := checker.Check(got, &checker.Expected{Text: "ab", IDs: []int{2, 3, 4, 5}, Finish: "stop"}, "", true); len(vs) > 0 {
-		t.Fatal(vs)
+	// A delayed literal with the same spelling would have the same decode.
+	if got.Text != "a" || got.Error == "" || got.Finish != "" {
+		t.Fatalf("ambiguous tail: %+v", got)
 	}
 }
 
@@ -610,5 +631,113 @@ func TestFirstTokenTimeoutCoversHeaders(t *testing.T) {
 	}
 	if got.Finish != "length" || len(got.Usage.Parity.Attempts) != 2 || got.Usage.Parity.Attempts[0].End != "stall" {
 		t.Fatalf("finish %q error %q usage %+v", got.Finish, got.Error, got.Usage)
+	}
+}
+
+func TestExtraHiddenCut(t *testing.T) {
+	v := detsim.NewVocab()
+	p := v.Encode("P")
+	ids := []int{100, 198, detsim.TokIMStart, 172}
+	step := detsim.NewDecodeStream(v, p, true, false).Step
+	want := ""
+	for _, id := range ids {
+		want += step(id)
+	}
+	g := serve(t, Config{}, splice.Config{VerifySplice: true, MaxSplices: 1}, replica{
+		rendered:   fmt.Sprintf(`{"token_ids":%v,"sampling_params":{"max_tokens":4,"skip_special_tokens":true,"stream_interval":3}}`, p),
+		detokenize: func(i []int) string { return v.Decode(i, false) },
+		generate: func(w http.ResponseWriter, r *http.Request) {
+			var in struct {
+				IDs []int `json:"token_ids"`
+			}
+			json.NewDecoder(r.Body).Decode(&in)
+			step := detsim.NewDecodeStream(v, in.IDs, true, false).Step
+			if firstAttempt(r) {
+				sendChunk(w, ids[:3], step(ids[0])+step(ids[1])+step(ids[2]), "")
+				return
+			}
+			sendChunk(w, ids[3:], step(ids[3]), "length")
+		}})
+	x := ask(g)
+	if x.Text != want || x.Error != "" || x.Finish != "length" || !slices.Equal(x.IDs, ids) {
+		t.Errorf("p=%v want %q got %q ids %v finish %q error %q", p, want, x.Text, x.IDs, x.Finish, x.Error)
+	}
+}
+
+func TestExtraLiteral(t *testing.T) {
+	for _, consistent := range []bool{false, true} {
+		g := serve(t, Config{}, splice.Config{VerifySplice: true, MaxSplices: 1}, replica{rendered: upTo(3),
+			detokenize: func(i []int) string {
+				if len(i) == 1 {
+					return "P"
+				}
+				if consistent && len(i) == 4 {
+					return "Pa[1]b"
+				}
+				return "Pa[1]"
+			},
+			generate: func(w http.ResponseWriter, r *http.Request) {
+				if firstAttempt(r) {
+					sendChunk(w, []int{2, 3}, "a", "")
+					return
+				}
+				sendChunk(w, []int{4}, "b", "length")
+			}})
+		x := ask(g)
+		if !consistent {
+			if x.Error == "" || x.Finish != "" || x.Text != "a[1]" {
+				t.Fatalf("inconsistent final decode: %+v", x)
+			}
+			continue
+		}
+		if x.Text != "a[1]b" || x.Finish != "length" || x.Error != "" {
+			t.Errorf("got %q ids %v finish %q", x.Text, x.IDs, x.Finish)
+		}
+	}
+}
+
+func TestExtraBadDecode(t *testing.T) {
+	g := serve(t, Config{}, splice.Config{}, replica{rendered: upTo(3), generate: func(w http.ResponseWriter, r *http.Request) {
+		if firstAttempt(r) {
+			sendChunk(w, []int{2, 3}, "a", "")
+			return
+		}
+		sendChunk(w, []int{4}, "Paé", "length")
+	}})
+	g.up = upstream.New(upstream.Options{Transport: badDecode{upstream.NewTransport(upstream.Options{})}})
+	g.engine = splice.NewEngine(splice.Config{MaxSplices: 1, VerifySplice: true}, g.up, g.pool, nil, nil)
+	defer g.engine.Wait()
+	x := ask(g)
+	if x.Finish != "" || x.Error == "" || x.Text != "a" {
+		t.Errorf("got %q ids %v finish %q", x.Text, x.IDs, x.Finish)
+	}
+}
+
+type badDecode struct{ http.RoundTripper }
+
+func (d badDecode) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Path != "/detokenize" {
+		return d.RoundTripper.RoundTrip(r)
+	}
+	r.Body.Close()
+	return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+}
+
+func TestExtraSlow(t *testing.T) {
+	v := detsim.NewVocab()
+	for n := range 8 {
+		b := []byte("🦊🦊c é日")
+		step := slowDetokenizer(v, v.Encode("ab"+string(b[:n])))
+		s := ""
+		for _, x := range b[n:] {
+			s += step(3 + int(x))
+		}
+		want := string(b[n:])
+		for !utf8.ValidString(want) {
+			want = want[1:]
+		}
+		if s != want {
+			t.Errorf("cut %d got %q want %q", n, s, want)
+		}
 	}
 }

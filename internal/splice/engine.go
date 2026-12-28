@@ -239,14 +239,15 @@ type attempt struct {
 	firstAt   time.Time
 	lastAt    time.Time
 
-	verify     chan verdict
-	verifyDone bool
-	cut        *cut
+	verify    chan verdict
+	names     map[int]string
+	ptailText *string
+	cut       *cut
 }
 
-// cut is the state of a resume inside a character. It is nil once the replica's
-// text can be used as it is.
+// cut tracks the decoded and streamed prefixes of a verified attempt.
 type cut struct {
+	base  string // decode at the cut, before new tokens
 	chars int    // in the prompt after the text sent, with replacement characters
 	sent  string // before the resume
 	raw   string // the replica's text since the resume
@@ -264,6 +265,7 @@ func (a *attempt) release() {
 }
 
 type verdict struct {
+	decoded  string
 	missing  string
 	cut      int
 	conflict bool
@@ -296,9 +298,6 @@ type session struct {
 	lastSendAt time.Time
 	failAt     time.Time
 	resumeGap  bool
-
-	ptMu      sync.Mutex
-	ptailText *string
 }
 
 // Run serves the request, failing over as needed, and returns when the
@@ -471,8 +470,12 @@ func (s *session) start(lease Lease) (*attempt, error) {
 
 	if n > 1 && len(s.committed) > 0 && s.e.cfg.OutputMode == "text" && s.e.cfg.VerifySplice && mut != MutNaiveText {
 		a.verify = make(chan verdict, 1)
-		committed, sent := append([]int(nil), s.committed...), s.text.String()
-		s.e.bg.Go(func() { s.verifyText(a, committed, sent) })
+		committed := slices.Clone(s.committed)
+		sent := s.text.String()
+		s.e.bg.Go(func() {
+			d, err := s.visible(a, committed, sent, true)
+			a.verify <- verdict{decoded: d, err: err}
+		})
 	}
 
 	hdr := http.Header{}
@@ -691,9 +694,9 @@ func (s *session) handle(a *attempt, ev event) (done, next bool) {
 		finish = *c.FinishReason
 	}
 	final := ended(finish)
-	if a.verify != nil && !a.verifyDone && (len(ids) > 0 || text != "" || final) {
+	if a.verify != nil && (len(ids) > 0 || text != "" || final) {
 		v := <-a.verify
-		a.verifyDone = true
+		a.verify = nil
 		if err := s.applyVerdict(a, v); err != nil {
 			return s.failover(a, "verify", err), true
 		}
@@ -893,114 +896,144 @@ func (s *session) abortAsync(a *attempt, why string) {
 	s.e.bg.Go(func() { s.abortSync(a, why) })
 }
 
-// verifyText compares the text sent so far with the new replica's
-// detokenization of the committed tokens. It finds text an old replica held
-// back and never sent, and resume prompts that end inside a character.
-func (s *session) verifyText(a *attempt, committed []int, sent string) {
-	d, err := s.decodeOutput(a.ctx, a.lease, committed)
-	if err != nil {
-		a.verify <- verdict{err: err}
-		return
+// A name in a batch decode is only a candidate. Check the token itself
+// before removing it, then decode again so bytes on either side can join.
+var special = regexp.MustCompile(`<[^<>\s]+>|\[[^\[\]\s]+\]`)
+
+func (s *session) visible(a *attempt, ids []int, observed string, boundary bool) (string, error) {
+	d, err := s.decodeOutput(a, ids)
+	skip, set := s.req.Rendered.Bool("skip_special_tokens")
+	if err != nil || set && !skip || !special.MatchString(d) || d == observed {
+		return d, err
 	}
-	a.verify <- judge(d, sent)
+	if a.names == nil {
+		a.names = make(map[int]string)
+	}
+	var kept []int
+	for i, id := range ids {
+		name, ok := a.names[id]
+		if !ok {
+			one, err := s.e.up.Detokenize(a.ctx, a.lease.URL(), s.req.Model, []int{id})
+			if err != nil {
+				return "", err
+			}
+			if one != "" && special.FindString(one) == one {
+				name = one
+			}
+			a.names[id] = name
+		}
+		if name == "" || !boundary && a.cut.chars > 0 && strings.Contains(observed, name) {
+			kept = append(kept, id)
+			continue
+		}
+		if boundary || a.cut.chars == 0 {
+			// A trailing name might instead be delayed literal text. A
+			// replacement immediately before it may hide a split character.
+			before, err := s.decodeOutput(a, kept)
+			if err != nil {
+				return "", err
+			}
+			if strings.HasPrefix(observed, before+name) {
+				kept = append(kept, id)
+				continue
+			}
+			if boundary && strings.HasPrefix(before, observed) && !endsInside(before) {
+				return "", fmt.Errorf("ambiguous held token at %d", i)
+			}
+		}
+	}
+	if len(kept) == len(ids) {
+		return d, nil
+	}
+	// A slow decoder may have swallowed an entire literal name. If the
+	// unfiltered decode also explains the stream, neither reading is safe.
+	if !boundary && a.cut.chars > 0 {
+		if want, ok := strings.CutPrefix(d, a.cut.sent); ok && slices.Contains(a.cut.readings(want), want) {
+			return "", errors.New("ambiguous special token after split character")
+		}
+	}
+	return s.decodeOutput(a, kept)
 }
 
 func judge(decoded, sent string) verdict {
-	rest, inside := after(decoded, sent), endsInside(decoded)
-	switch {
-	case inside && len(rest) == 1:
-		return verdict{cut: max(1, utf8.RuneCountInString(rest[0]))}
-	case inside:
-		return verdict{conflict: true, cut: 1}
-	case len(rest) == 0:
+	rest, ok := strings.CutPrefix(decoded, sent)
+	if endsInside(decoded) {
+		if !ok {
+			return verdict{cut: 1, conflict: true}
+		}
+		return verdict{cut: max(1, utf8.RuneCountInString(rest))}
+	}
+	if !ok {
 		return verdict{conflict: true}
 	}
-	return verdict{missing: rest[len(rest)-1]}
+	return verdict{missing: rest}
 }
 
-// special matches the name of a special token, such as <|im_end|>. vLLM leaves
-// it out of the text it streams, but /detokenize does not.
-var special = regexp.MustCompile(`<[^<>\s]+>|\[[^\[\]\s]+\]`)
-
-// after returns what a decoded text has after the text sent. There are two
-// answers if that part has a name which may be a special token or plain text,
-// and none if the texts differ.
-func after(decoded, sent string) []string {
-	rest, ok := strings.CutPrefix(decoded, sent)
-	if !ok {
-		if rest, ok = strings.CutPrefix(special.ReplaceAllString(decoded, ""), sent); !ok {
-			return nil
-		}
-	}
-	if plain := special.ReplaceAllString(rest, ""); plain != rest {
-		return []string{rest, plain}
-	}
-	return []string{rest}
-}
-
-// applyVerdict sends text the old replica held back. It returns an error if
-// the new replica's text cannot be trusted: a resume prompt that ends inside a
-// character makes vLLM send the whole prompt as its first text.
 func (s *session) applyVerdict(a *attempt, v verdict) error {
-	switch {
-	case v.err != nil:
+	sent := s.text.String()
+	d := v.decoded
+	if v.err != nil {
 		s.e.obs.Reconciled("verify_error")
 		return fmt.Errorf("could not check the resume point: %w", v.err)
-	case v.conflict:
+	}
+	v = judge(d, sent)
+	if v.conflict {
 		s.e.obs.Reconciled("conflict")
-		s.e.obs.Violation("text_conflict")
-		if v.cut > 0 {
-			return errors.New("resume point is inside a character and its text does not match")
+		if d == "" || v.cut > 0 || strings.ReplaceAll(sent, " .", ".") != d {
+			s.e.obs.Violation("text_conflict")
+			return errors.New("resume point does not match committed text")
 		}
-	case v.cut > 0:
+	}
+	if v.cut > 0 {
 		s.e.obs.Reconciled("mid_char")
-		a.cut = &cut{chars: v.cut, sent: s.text.String()}
-	case v.missing != "":
+	}
+	if v.missing != "" {
 		s.e.obs.Reconciled("missing_suffix")
 		if mut != MutNoMissingSuffix {
 			s.emit(v.missing, nil)
 		}
 	}
+	a.cut = &cut{base: d, chars: v.cut, sent: s.text.String()}
 	return nil
 }
 
-// repairCut gives the text to send for a chunk after a resume inside a
-// character. The replica's own text can be wrong there, so it only tells how
-// much of the decoded text is out.
+// Compare every resumed emission, including an empty finish. The engine
+// can lag the decode until the finish, but can never get ahead of it.
 func (s *session) repairCut(a *attempt, ids []int, text, finish string) (string, error) {
 	c := a.cut
 	c.raw += text
 	final := ended(finish)
 	all := slices.Concat(s.committed, s.tentative, ids)
-	if finish == "stop" && !s.req.IncludeStop {
-		all = all[:len(all)-1] // vLLM does not send the text of the stop token.
+	if finish == "stop" && !s.req.IncludeStop && len(ids) > 0 {
+		all = all[:len(all)-1]
 	}
 	decoded, err := s.wholeText(a, all)
 	if err != nil {
 		s.e.obs.Reconciled("verify_error")
-		return "", fmt.Errorf("could not repair the resume point: %w", err)
+		return "", err
 	}
 	since := s.text.String()[len(c.sent):]
 	var fits []string
-	for _, want := range after(decoded, c.sent) {
+	if c.chars == 0 {
+		if want, ok := strings.CutPrefix(decoded, c.base); ok && strings.HasPrefix(want, c.raw) && (!final || c.raw == want) {
+			fits = []string{c.raw}
+		}
+	} else if want, ok := strings.CutPrefix(decoded, c.sent); ok {
 		for _, r := range c.readings(want) {
-			if strings.HasPrefix(r, since) && (r == want || !final) && !slices.Contains(fits, r) {
+			if strings.HasPrefix(r, since) && (!final || r == want) && !slices.Contains(fits, r) {
 				fits = append(fits, r)
 			}
 		}
 	}
-	if len(fits) == 0 || final && len(fits) > 1 {
+	if len(fits) == 0 {
 		s.e.obs.Violation("text_conflict")
-		return "", errors.New("could not repair the resume point: its text does not match")
+		return "", errors.New("resumed text does not match its tokens")
 	}
-	if len(fits) == 1 {
-		a.cut = nil
-	}
-	// Send what all readings share. A later chunk or the finish decides.
 	out := fits[0]
 	for _, r := range fits[1:] {
 		for !strings.HasPrefix(r, out) {
-			out = out[:len(out)-1]
+			_, n := utf8.DecodeLastRuneInString(out)
+			out = out[:len(out)-n]
 		}
 	}
 	return out[len(since):], nil
@@ -1032,7 +1065,7 @@ func (s *session) wholeText(a *attempt, ids []int) (string, error) {
 		if len(ids)-n == limit {
 			return "", fmt.Errorf("the last %d tokens end inside a character", limit)
 		}
-		d, err := s.decodeOutput(a.ctx, a.lease, ids[:n])
+		d, err := s.visible(a, ids[:n], a.cut.sent+a.cut.raw, false)
 		if err != nil || !endsInside(d) {
 			return d, err
 		}
@@ -1046,20 +1079,17 @@ func endsInside(s string) bool { return strings.HasSuffix(s, "\uFFFD") }
 // decodeOutput detokenizes output tokens in the context of the prompt's
 // tail, so tokenizers that drop a leading space at the start of a sequence
 // decode the same way they do mid-stream.
-func (s *session) decodeOutput(ctx context.Context, l Lease, out []int) (string, error) {
+func (s *session) decodeOutput(a *attempt, out []int) (string, error) {
 	ptail := s.prompt[len(s.prompt)-min(4, len(s.prompt)):]
-	s.ptMu.Lock()
-	pt := s.ptailText
-	s.ptMu.Unlock()
+	ctx, l := a.ctx, a.lease
+	pt := a.ptailText
 	if pt == nil {
 		t, err := s.e.up.Detokenize(ctx, l.URL(), s.req.Model, ptail)
 		if err != nil {
 			return "", err
 		}
 		pt = &t
-		s.ptMu.Lock()
-		s.ptailText = pt
-		s.ptMu.Unlock()
+		a.ptailText = pt
 	}
 	full, err := s.e.up.Detokenize(ctx, l.URL(), s.req.Model, append(append([]int(nil), ptail...), out...))
 	if err != nil {
