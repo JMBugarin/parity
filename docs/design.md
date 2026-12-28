@@ -53,6 +53,10 @@ When `len(prev_token_ids) > read_offset`, the window still holds part of a chara
 
 The gateway compares the replica's accumulated text with prefixes of the decoded continuation. A fast decoder can repeat the prompt, so its text may end with the accepted text followed by such a prefix. A slow decoder can omit characters, so a prefix may instead end with the replica's text. If nonempty replica text fits neither reading, the attempt fails before that event reaches the client. If only the full continuation fits, the gateway returns to the replica's text on the next event. While several prefixes fit, as with repeated emoji, or the replica stays silent, the gateway continues using derender.
 
+## Upstream connections
+
+The gateway retires idle HTTP connections after four seconds. Configure vLLM with at least five seconds of HTTP keep-alive (`VLLM_HTTP_TIMEOUT_KEEP_ALIVE=5` by default in v0.34.0). If a reused socket closes during a request, Go can replay render, derender and abort. The gateway marks these requests internally without sending an idempotency header. It drops forwarded idempotency keys so a transport retry cannot start generation twice after the server receives the request. With the standard transport, the gateway opens a fresh connection for each subsequent generation attempt, which has its own request ID. Custom transports retain their own connection policy.
+
 ## Failure detection
 
 | Signal | Reason label | Before first committed token | After |
