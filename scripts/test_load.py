@@ -2,18 +2,21 @@
 
 import contextlib
 import hashlib
+import http.server
 import io
+import itertools
 import json
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.request
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import e2
 import rolling
@@ -88,16 +91,20 @@ class ResumeGapTests(LocalTests):
             e2.report(self.tmp)
 
 
+def chunk(ids=None, text="", finish=None):
+    return {"choices": [{"delta": {"content": text}, "token_ids": ids, "finish_reason": finish}]}
+
+
 class RollingTests(LocalTests):
     def stream(self, mode, *events, done=True):
+        """Give the client this answer. Return its error and the number of failovers."""
         body = "".join(f"data: {json.dumps(e)}\n\n" for e in events) + "data: [DONE]\n\n" * done
+        row = dict(deadline=float("inf"), pause=0, failovers=0)
         with patch.object(client.urllib.request, "urlopen", return_value=io.BytesIO(body.encode())):
-            return client.stream(mode)
+            client.stream(row, mode)
+        return row["error"], row["failovers"]
 
     def test_stream(self):
-        def chunk(ids=None, text="", finish=None):
-            return {"choices": [{"delta": {"content": text}, "token_ids": ids, "finish_reason": finish}]}
-
         tokens, end = [chunk([i], "x") for i in range(128)], chunk(finish="length")
         answer = hashlib.sha256(f"27 {list(range(128))} {'x' * 128}".encode()).hexdigest()
         for mode, extra, failovers in (("splice", {"parity": {"failovers": 1}}, 1), ("passthrough", {}, 0)):
@@ -107,36 +114,82 @@ class RollingTests(LocalTests):
 
             good, other = usage(**extra), usage(**{} if extra else {"parity": {"failovers": 0}})
             with patch.object(client, "ANSWER", answer):
-                self.assertEqual(self.stream(mode, *tokens, end, good)[0], failovers)
-                for name, events in {
-                    "no usage": [*tokens, end],
-                    "no finish": [*tokens, good],
-                    "another finish": [*tokens, chunk(finish="stop"), good],
-                    "lost token": [*tokens[1:], end, good],
-                    "another token": [chunk([5], "x"), *tokens[1:], end, good],
-                    "another text": [chunk([0], "y"), *tokens[1:], end, good],
-                    "wrong count": [*tokens, end, usage(completion=127, total=154, **extra)],
-                    "wrong prompt": [*tokens, end, usage(prompt=26, total=154, **extra)],
-                    "wrong total": [*tokens, end, usage(total=0, **extra)],
-                    "metadata of the other mode": [*tokens, end, other],
-                    "error": [*tokens, end, good, {"error": {"message": "gave up"}}],
-                    "error without a message": [*tokens, end, good, {"error": {}}],
-                }.items():
-                    with self.subTest(name, mode=mode), self.assertRaises((ValueError, KeyError)):
-                        self.stream(mode, *events)
-                with self.assertRaisesRegex(ValueError, "terminator"):
-                    self.stream(mode, *tokens, end, good, done=False)
+                self.assertEqual(self.stream(mode, *tokens, end, good), (None, failovers))
+                self.assertIn("no terminator", self.stream(mode, *tokens, end, good, done=False)[0])
+                for error, events in (
+                    ("KeyError", [*tokens, end]),
+                    ("finish None", [*tokens, good]),
+                    ("finish stop", [*tokens, chunk(finish="stop"), good]),
+                    ("127 token IDs", [*tokens[1:], end, good]),
+                    ("not the answer", [chunk([5], "x"), *tokens[1:], end, good]),
+                    ("not the answer", [chunk([0], "y"), *tokens[1:], end, good]),
+                    ("not the answer", [*tokens, end, usage(prompt=26, total=154, **extra)]),
+                    ("usage", [*tokens, end, usage(completion=127, total=154, **extra)]),
+                    ("usage", [*tokens, end, usage(total=0, **extra)]),
+                    ("in mode", [*tokens, end, other]),
+                    ("ErrorEvent: gave up", [*tokens, end, good, {"error": {"message": "gave up"}}]),
+                    ("ErrorEvent", [*tokens, end, good, {"error": {}}]),
+                ):
+                    with self.subTest(error, mode=mode):
+                        self.assertIn(error, self.stream(mode, *events)[0])
+
+    def load(self, url, mode):
+        """Run the client for a bit more than a second. The operator answers after 0.6 s."""
+        operator = Mock(readline=lambda: time.sleep(0.6))
+        with (patch.object(client, "URL", url + "/v1/chat/completions"), patch("sys.stdin", operator),
+              patch.object(client, "MARGIN", client.SECOND // 2),
+              contextlib.redirect_stdout(io.StringIO()) as out):
+            client.main(mode, rolling.RATE)
+        ready, rows = out.getvalue().splitlines()
+        self.assertRegex(ready, r"^ready \d")
+        return json.loads(rows)
 
     def test_both_modes_give_the_answer_of_the_model(self):
         *_, splice, passthrough = self.start([], ["--mode=splice"], ["--mode=passthrough"])
         for mode, url in (("splice", splice), ("passthrough", passthrough)):
-            with self.subTest(mode), patch.object(client, "URL", url + "/v1/chat/completions"):
-                self.assertEqual(client.stream(mode)[0], 0)
+            with self.subTest(mode):
+                rows = self.load(url, mode)
+                self.assertEqual([row[4:] for row in rows], [[0, None]] * 18)
+                rolling.check(dict(requests=rows, events=[[0.6, "restart"]]))
+
+    def test_each_request_has_a_row(self):
+        """The first stream trickles, the second gets an error and the others stop after a token."""
+        numbers, over = itertools.count(), threading.Event()
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                number = next(numbers)
+                self.send_response(502 if number == 1 else 200)
+                self.end_headers()
+                self.wfile.write(b"no engine" if number == 1 else f"data: {json.dumps(chunk([1]))}\n".encode())
+                with contextlib.suppress(OSError):
+                    while number != 1 and not over.wait(0.02):
+                        self.wfile.write(b": wait\n" * (number == 0))
+
+            def log_message(self, *_):
+                pass
+
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            with patch.object(client, "LIMIT", client.SECOND):
+                rows = self.load(f"http://127.0.0.1:{server.server_port}", "splice")
+            over.set()
+            server.shutdown()
+        self.assertEqual(len(rows), 18)
+        self.assertEqual(rows[0][5], "TimeoutError: the stream took too long")
+        self.assertEqual(rows[1][5], "HTTP 502: no engine")
+        self.assertEqual(rows[-1][5], "did not finish")
+        for planned, start, end, pause, _, error in rows[:1] + rows[2:]:
+            self.assertIsNotNone(error)
+            self.assertAlmostEqual((end - planned) / client.SECOND, 1, delta=0.3)
+            self.assertAlmostEqual((end - start) / client.SECOND, pause / client.SECOND, delta=0.1)
 
     def test_report(self):
+        slot = 62_500_000
+        good = [[i * slot, i * slot + 1000, i * slot + 10**9, 12_510_000, i < 2, None] for i in range(400)]
         rows = [dict(action=action, deployment=app, mode=mode, engine_pre_stop_s=pre_stop,
-                     events=[[5, "restart"], [20, "old pods gone"]], last_request_s=25,
-                     attempted=400, completed=399, resumed=2, longest_pause_ms=31.4)
+                     events=[[5, "restart"], [20, "old pods gone"]], requests=good)
                 for action, app, mode, pre_stop, repeats in rolling.RUNS for _ in range(repeats)]
 
         def report(rows):
@@ -146,10 +199,24 @@ class RollingTests(LocalTests):
 
         lines = report(rows)
         self.assertEqual(len(lines), len(rolling.RUNS))
-        self.assertEqual(lines[0], "| Engine restart | splice | 10 s | 3 | 1,200 | 1,197 | 6 | 3 | 31 ms |")
-        for broken in (rows[1:], [{**rows[0], "last_request_s": 19}, *rows[1:]]):
-            with self.assertRaisesRegex(ValueError, "missing run, or the load ended too early"):
-                report(broken)
+        self.assertEqual(lines[0], "| Engine restart | splice | 10 s | 3 | 1,200 | 1,200 | 6 | 0 | 13 ms |")
+
+        # A stream that failed after a pause of 5 s.
+        failed = [*good[:9], [*good[9][:3], 5 * 10**9, 0, "ValueError: not the answer of the model"], *good[10:]]
+        self.assertEqual(report([{**rows[0], "requests": failed}, *rows[1:]])[0],
+                         "| Engine restart | splice | 10 s | 3 | 1,200 | 1,199 | 6 | 1 | 5000 ms |")
+
+        with self.assertRaisesRegex(ValueError, "missing run"):
+            report(rows[1:])
+        for reason, requests in (
+            ("the load ended too early", good[:320]),
+            ("a planned request is missing", good[:80] + good[160:]),
+            ("a request started 5000 ms late",  # The client stops from second 5 to 10.
+             [[p, max(s, 10**10) if 80 <= p / slot < 160 else s, *more] for p, s, *more in good]),
+            ("a request started 300 ms late", [*good[:9], [good[9][0], good[9][0] + 3 * 10**8, *good[9][2:]], *good[10:]]),
+        ):
+            with self.subTest(reason), self.assertRaisesRegex(ValueError, reason):
+                report([{**rows[0], "requests": requests}, *rows[1:]])
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ from pathlib import Path
 
 from evidence import header
 
+RATE = 16  # Requests per second.
 RUNS = (  # Action, deployment, gateway mode, preStop of the engines in seconds, runs.
     ("restart", "detsim", "splice", 10, 3),
     ("restart", "parity-gateway", "splice", 10, 3),
@@ -92,7 +93,7 @@ def double_kill(app):
 
 def under_load(action, app, mode):
     command = ["kubectl", "--context", CONTEXT, "-n", "default", "exec", "-i", "parity-client",
-               "--", "python", "/client/client.py", mode]
+               "--", "python", "/client/client.py", mode, str(RATE)]
     with subprocess.Popen(command, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as client:
         word, elapsed = (client.stdout.readline().split() or [None, 0])[:2]
         if word != "ready":
@@ -102,7 +103,19 @@ def under_load(action, app, mode):
         output, _ = client.communicate("complete\n", timeout=60)
         if client.returncode:
             raise RuntimeError("load client failed")
-    return dict(events=events, **json.loads(output))
+    return dict(events=events, requests=json.loads(output))
+
+
+def check(row):
+    """Refuse a run with a hole in the load. See client.py for the fields of a request."""
+    starts = [request[:2] for request in row["requests"]]
+    if [planned for planned, _ in starts] != [i * 10**9 // RATE for i in range(len(starts))]:
+        raise ValueError("a planned request is missing")
+    late = max(start - planned for planned, start in starts)
+    if late > 0.25e9:
+        raise ValueError(f"a request started {late / 1e6:.0f} ms late")
+    if starts[-1][0] < row["events"][-1][0] * 1e9:
+        raise ValueError("the load ended too early")
 
 
 def configure(mode, pre_stop):
@@ -140,30 +153,42 @@ def main():
             row = dict(action=action, deployment=app, mode=mode, engine_pre_stop_s=pre_stop,
                        repeat=repeat, **under_load(globals()[action], app, mode))
             print(json.dumps(row), flush=True)
-            print(action, app, mode, pre_stop, repeat, row["completed"], "of", row["attempted"],
-                  "resumed", row["resumed"], file=sys.stderr)
-            failed |= bool(row["errors"]) and (mode, pre_stop) == ("splice", 10) and action != "double_kill"
+            check(row)
+            result = total([row])
+            print(action, app, mode, pre_stop, repeat, result, file=sys.stderr)
+            failed |= result["failed"] > 0 and (mode, pre_stop) == ("splice", 10) and action != "double_kill"
     if failed:
         sys.exit("A stream failed")
 
 
+def total(runs):
+    requests = [request for row in runs for request in row["requests"]]
+    failed = sum(error is not None for *_, error in requests)
+    return dict(attempted=len(requests), completed=len(requests) - failed, failed=failed,
+                resumed=sum(request[4] > 0 for request in requests),
+                pause_ms=max(request[3] for request in requests) / 1e6)
+
+
+def cells(path):
+    """Check each run and add up the cells of RUNS that the file has."""
+    _, *rows = map(json.loads, Path(path).read_text().splitlines())
+    out = {}
+    for *cell, repeats in RUNS:
+        runs = [r for r in rows if [r["action"], r["deployment"], r["mode"], r["engine_pre_stop_s"]] == cell]
+        for row in runs:
+            check(row)
+        if len(runs) not in (0, repeats):
+            raise ValueError("missing run")
+        if runs:
+            out[tuple(cell)] = dict(runs=repeats, **total(runs))
+    return out
+
+
 def report(path):
-    rows = [json.loads(line) for line in Path(path).read_text().splitlines()][1:]
     names = {"restart": "restart", "evict": "eviction", "kill": "SIGKILL", "double_kill": "SIGKILL, both within 2 s"}
-    lines = []
-    for action, app, mode, pre_stop, repeats in RUNS:
-        cell = [r for r in rows if (r["action"], r["deployment"], r["mode"], r["engine_pre_stop_s"])
-                == (action, app, mode, pre_stop)]
-        if not cell:
-            continue
-        if len(cell) != repeats or any(r["last_request_s"] < r["events"][-1][0] for r in cell):
-            raise ValueError("missing run, or the load ended too early")
-        total = {k: sum(r[k] for r in cell) for k in ("attempted", "completed", "resumed")}
-        lines.append(f"| {'Engine' if app == 'detsim' else 'Gateway'} {names[action]} | {mode} | {pre_stop} s | "
-                     f"{repeats} | {total['attempted']:,} | {total['completed']:,} | {total['resumed']} | "
-                     f"{total['attempted'] - total['completed']} | "
-                     f"{max(r['longest_pause_ms'] for r in cell):.0f} ms |")
-    return lines
+    return [f"| {'Engine' if app == 'detsim' else 'Gateway'} {names[action]} | {mode} | {pre_stop} s | "
+            f"{t['runs']} | {t['attempted']:,} | {t['completed']:,} | {t['resumed']} | {t['failed']} | "
+            f"{t['pause_ms']:.0f} ms |" for (action, app, mode, pre_stop), t in cells(path).items()]
 
 
 if __name__ == "__main__":
