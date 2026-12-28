@@ -150,10 +150,12 @@ func NewEngine(cfg Config, up Upstream, picker Picker, obs Observer, tracer trac
 
 func (e *Engine) Config() Config { return e.cfg }
 
-// Pick waits up to PickWait for a replica. A replica in failed has to pass a
+// Pick charges only selection and health probes to the current recovery budget. A replica in failed has to pass a
 // health check first.
-func (e *Engine) Pick(ctx context.Context, failed []string) (Lease, error) {
-	ctx, cancel := context.WithTimeout(ctx, e.cfg.PickWait)
+func (e *Engine) Pick(ctx context.Context, failed []string, waited *time.Duration) (Lease, error) {
+	start := time.Now()
+	defer func() { *waited += time.Since(start) }()
+	ctx, cancel := context.WithTimeout(ctx, e.cfg.PickWait-*waited)
 	defer cancel()
 	var probed []string
 	for {
@@ -190,6 +192,7 @@ func (e *Engine) Readers() int64 { return e.inflight.Load() }
 
 // Request is one client request after rendering.
 type Request struct {
+	RenderWait  time.Duration // Time spent picking replicas before generation.
 	ID          string
 	Rendered    *upstream.Rendered
 	Model       string
@@ -300,10 +303,11 @@ type verdict struct {
 }
 
 type session struct {
-	e   *Engine
-	req *Request
-	ctx context.Context
-	snk Sink
+	waited time.Duration
+	e      *Engine
+	req    *Request
+	ctx    context.Context
+	snk    Sink
 
 	prompt    []int
 	committed []int
@@ -332,6 +336,7 @@ type session struct {
 func (e *Engine) Run(ctx context.Context, req *Request, snk Sink) *Result {
 	s := &session{
 		e: e, req: req, ctx: ctx, snk: snk,
+		waited:  req.RenderWait,
 		prompt:  req.Rendered.TokenIDs,
 		stop:    NewStopMatcher(req.Stops, req.IncludeStop),
 		events:  make(chan event, 64),
@@ -358,7 +363,7 @@ func (s *session) remaining() int { return s.req.MaxTokens - len(s.committed) }
 
 func (s *session) run() {
 	for {
-		lease, err := s.e.Pick(s.ctx, s.failed)
+		lease, err := s.e.Pick(s.ctx, s.failed, &s.waited)
 		if s.ctx.Err() != nil {
 			if err == nil {
 				lease.Release()
@@ -775,6 +780,9 @@ func (s *session) accept(a *attempt, ids []int, text string, final bool) {
 	newIDs := s.tentative
 	s.tentative = nil
 	s.committed = append(s.committed, newIDs...)
+	if len(newIDs) > 0 {
+		s.waited = 0
+	}
 	a.tokens += len(newIDs)
 	s.emit(text, newIDs)
 }

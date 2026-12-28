@@ -284,7 +284,8 @@ func (g *Gateway) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 	span.SetAttributes(attribute.String("parity.request_id", id), attribute.String("parity.session_id", session))
 	fwd := g.forwardHeaders(r)
-	rendered, code, err := g.render(ctx, fields, fwd, session)
+	var waited time.Duration
+	rendered, code, err := g.render(ctx, fields, fwd, session, &waited)
 	if err != nil {
 		if !g.expired(ctx, w, span) {
 			g.reject(w, span, code, err.Error())
@@ -302,7 +303,7 @@ func (g *Gateway) handleChat(w http.ResponseWriter, r *http.Request) {
 		model = cr.Model
 	}
 	req := &splice.Request{
-		ID:          session,
+		ID: session, RenderWait: waited,
 		Rendered:    rendered,
 		Model:       model,
 		Stops:       rendered.Stops(),
@@ -388,7 +389,7 @@ func (g *Gateway) reject(w http.ResponseWriter, span trace.Span, code int, msg s
 
 // render applies the chat template once, on any replica, retrying on
 // another replica if one is down.
-func (g *Gateway) render(ctx context.Context, m map[string]json.RawMessage, fwd http.Header, id string) (*upstream.Rendered, int, error) {
+func (g *Gateway) render(ctx context.Context, m map[string]json.RawMessage, fwd http.Header, id string, waited *time.Duration) (*upstream.Rendered, int, error) {
 	m["stream"] = json.RawMessage("false")
 	delete(m, "stream_options")
 	delete(m, "return_token_ids")
@@ -400,7 +401,7 @@ func (g *Gateway) render(ctx context.Context, m map[string]json.RawMessage, fwd 
 	var failed []string
 	var lastErr error
 	for i := 0; i <= g.cfg.RenderRetries; i++ {
-		l, err := g.engine.Pick(ctx, failed)
+		l, err := g.engine.Pick(ctx, failed, waited)
 		if err != nil {
 			return nil, http.StatusServiceUnavailable, err
 		}

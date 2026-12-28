@@ -18,7 +18,7 @@ Verification requires `--verify-splice=true`, matching tokenizers and a working 
 
 The gateway rejects a decode that contradicts the accepted prefix or, during split-character repair, cannot explain the replica's nonempty text. A failed or malformed call also ends the attempt. A false decode that contradicts neither source cannot be detected. In particular a silent replica gives no independent check on a new delta. At a clean boundary or once the replica catches up, the gateway trusts its normal text stream.
 
-If every available replica has failed this request, the gateway can wait up to `PickWait` for one to pass its health check. The request deadline still applies. If no replica recovers, the client receives an error.
+In splice mode, replica selection and health probes share one `PickWait` budget across render and generation retries. Each committed token renews it. Time spent rendering or generating does not count against it. The request deadline still applies. If no replica recovers, the client receives an error.
 
 ## Not promised
 

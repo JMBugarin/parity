@@ -873,7 +873,45 @@ func TestAllEnginesRestart(t *testing.T) {
 }
 
 // A new request waits for an engine as long as a stream does.
+type intermittent struct {
+	http.RoundTripper
+	down      atomic.Bool
+	recovered atomic.Bool
+	start     time.Time
+}
+
+func (d *intermittent) RoundTrip(r *http.Request) (*http.Response, error) {
+	if !d.down.Load() || r.URL.Path == "/health" && time.Since(d.start) >= 1300*time.Millisecond && d.recovered.CompareAndSwap(false, true) {
+		return d.RoundTripper.RoundTrip(r)
+	}
+	return nil, &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
+}
+
 func TestRequestDuringARestart(t *testing.T) {
+	for _, stage := range []string{"render", "generate", "resume"} {
+		t.Run(stage, func(t *testing.T) {
+			d := &intermittent{RoundTripper: upstream.NewTransport(upstream.Options{})}
+			d.down.Store(stage == "render")
+			g := serve(t, Config{RenderRetries: 2}, splice.Config{}, replica{rendered: upTo(4), generate: func(w http.ResponseWriter, r *http.Request) {
+				if stage == "resume" {
+					sendChunk(w, []int{2, 3}, "ab", "")
+				}
+				d.down.Store(true)
+				panic(http.ErrAbortHandler)
+			}})
+			g.up = upstream.New(upstream.Options{Transport: d})
+			g.engine = splice.NewEngine(splice.Config{MaxRetries: 2, MaxSplices: 2}, g.up, g.pool, nil, nil)
+			d.start = time.Now()
+			x := ask(g)
+			elapsed := time.Since(d.start)
+			g.engine.Wait()
+			checkReleased(t, g.pool)
+			if !d.recovered.Load() || elapsed < 1900*time.Millisecond || elapsed > 2500*time.Millisecond || stage != "resume" && x.Status != 503 || stage == "resume" && (x.Text != "ab" || x.Error == "") {
+				t.Errorf("elapsed=%v status=%d text=%q error=%q", elapsed, x.Status, x.Text, x.Error)
+			}
+		})
+	}
+
 	for _, tc := range []struct {
 		down   time.Duration
 		status int
