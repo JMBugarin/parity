@@ -49,20 +49,26 @@ def restart(app):
 
 def evict(app):
     """Evict both pods. The budget must refuse the second until there is a new one."""
-    old, refused = pods(app), 0
-    for name in old:
+    def evicted(name):
         body = json.dumps(dict(apiVersion="policy/v1", kind="Eviction", metadata=dict(name=name)))
-        path = f"/api/v1/namespaces/default/pods/{name}/eviction"
-        while (reply := kubectl("create", "--raw", path, "-f", "-", input=body, check=False)).returncode:
-            if "disruption budget" not in reply.stderr:
-                raise RuntimeError(reply.stderr)
-            if not refused:
-                yield dict(event="eviction refused")
-            refused += 1
-            time.sleep(0.2)
-        yield dict(event="evicted")
-    if not refused:
-        raise RuntimeError("the budget let both pods go")
+        reply = kubectl("create", "--raw", f"/api/v1/namespaces/default/pods/{name}/eviction",
+                        "-f", "-", input=body, check=False)
+        if reply.returncode and "disruption budget" not in reply.stderr:
+            raise RuntimeError(reply.stderr)
+        return not reply.returncode
+
+    old, refused = pods(app), 0
+    first, second = old
+    if not evicted(first):
+        raise RuntimeError("the budget refused the first pod")
+    yield dict(event="evicted", pod=first)
+    while not evicted(second):
+        refused += 1
+        time.sleep(0.2)
+    new = [pod["status"].get("containerStatuses") for name, pod in pods(app).items() if name not in old]
+    if not refused or not any(state and state[0]["ready"] for state in new):
+        raise RuntimeError("the budget let the second pod go before there was a new one")
+    yield dict(event="evicted", pod=second, refused=refused)
     yield from settled(app, old)
 
 

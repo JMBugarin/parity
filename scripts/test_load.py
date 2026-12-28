@@ -183,6 +183,29 @@ class RollingTests(LocalTests):
             self.assertEqual((error, end), ("did not finish", planned + client.SECOND))
             self.assertAlmostEqual(pause / client.SECOND, (end - start) / client.SECOND, delta=0.3)
 
+    def test_evict(self):
+        """The budget must let the first pod go, and refuse the second until a new one is ready."""
+        def pods(new):
+            return {name: {"status": {"containerStatuses": [{"ready": ready}]}}
+                    for name, ready in [("a", True), ("b", True), *new]}
+
+        def evict(refusals, new):
+            replies = [Mock(returncode=refused, stderr="violate the pod's disruption budget") for refused in refusals]
+            with (patch.object(rolling, "pods", side_effect=[pods([]), pods(new)]), patch.object(rolling.time, "sleep"),
+                  patch.object(rolling, "kubectl", side_effect=[*replies, Mock(), Mock()])):
+                return list(rolling.evict("detsim"))
+
+        self.assertEqual(evict([0, 1, 1, 0], [("c", True)])[:2],
+                         [dict(event="evicted", pod="a"), dict(event="evicted", pod="b", refused=2)])
+        for reason, refusals, new in (
+            ("refused the first pod", [1, 0, 0], [("c", True)]),
+            ("before there was a new one", [0, 0], [("c", True)]),
+            ("before there was a new one", [0, 1, 0], [("c", False)]),
+            ("before there was a new one", [0, 1, 0], []),
+        ):
+            with self.subTest(refusals=refusals, new=new), self.assertRaisesRegex(RuntimeError, reason):
+                evict(refusals, new)
+
     def test_double_kill(self):
         """One command kills both engines, and the clock of the node gives the times."""
         def pods(restarts):
