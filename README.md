@@ -11,12 +11,19 @@ Run the [continuity tests and local Kubernetes demo](docs/e1.md). See [docs/guar
 Nothing here has run on a GPU yet. [E3](docs/e3.md), the comparison on a GPU, has no
 measurement.
 
-[Hosted CI](https://github.com/JMBugarin/parity/actions/runs/52179211266) passed
-10,000 deterministic streams, detected seven deliberately broken variants and
-survived three Kubernetes pod interruptions. In [480 simulated failovers](docs/e2.md),
-the median client gap at 8,192 tokens fell from 418–422 ms to 9–11 ms when the
-replacement had cached the original prompt. The timing model charges 50 µs per
-uncached token.
+[CI](https://github.com/JMBugarin/parity/actions/workflows/ci.yml) interrupts 10,000
+seeded streams from a deterministic engine and compares every answer with the
+uninterrupted one. The same comparison has to catch seven bugs planted in the gateway.
+CI also deletes a Kubernetes pod in the middle of a stream, three times.
+[E1](docs/e1.md) has the protocol.
+
+Against [vLLM v0.34.0 on a CPU](docs/evidence/M1/VERIFICATION.md), the gateway gave the
+same text, token IDs and usage as vLLM's own endpoint in all 620 streams. That test cuts
+the connection after every event of an answer.
+
+In [480 simulated failovers](docs/e2.md), the median client gap at 8,192 tokens fell from
+418–422 ms to 9–11 ms when the replacement had cached the original prompt. The timing
+model charges 50 µs per uncached token.
 
 ## What a failover looks like
 
