@@ -440,6 +440,25 @@ func TestHeldTextComesBeforeTheFinish(t *testing.T) {
 	}
 }
 
+// The count of min_tokens goes on after a splice.
+func TestStopStringsCountAfterMinTokens(t *testing.T) {
+	got := ask(serve(t, Config{}, splice.Config{MaxSplices: 1}, replica{
+		rendered: `{"token_ids":[1],"sampling_params":{"max_tokens":9,"min_tokens":3,"stop":["c","d"]}}`,
+		generate: func(w http.ResponseWriter, r *http.Request) {
+			if firstAttempt(r) {
+				sendChunk(w, []int{2}, "a", "")
+				return
+			}
+			for i, text := range []string{"b", "c", "d", "x"} {
+				sendChunk(w, []int{3 + i}, text, "")
+			}
+		},
+	}))
+	if vs := checker.Check(got, &checker.Expected{Text: "abc", IDs: []int{2, 3, 4, 5}, Finish: "stop"}, "", true); len(vs) > 0 || got.StopReason != "d" {
+		t.Fatal(vs, got.StopReason)
+	}
+}
+
 func TestNoInventedFinish(t *testing.T) {
 	for name, gen := range map[string]func(http.ResponseWriter){
 		"error at the limit":  func(w http.ResponseWriter) { sendChunk(w, []int{2}, "a", "error") },

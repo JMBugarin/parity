@@ -92,6 +92,9 @@ func TestStopCut(t *testing.T) {
 	if i, cut, _ := StopCut(pieces, []string{"STOP"}, true); i != 2 || cut != 7 {
 		t.Fatalf("include: %d %d", i, cut)
 	}
+	if _, cut, s := StopCut([]string{"xabcd"}, []string{"abcd", "bc", "abc"}, false); cut != 2 || s != "bc" {
+		t.Fatalf("overlapping: %d %q", cut, s)
+	}
 	if i, _, _ := StopCut(pieces, []string{"nope"}, false); i != -1 {
 		t.Fatal("false match")
 	}

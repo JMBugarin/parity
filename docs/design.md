@@ -107,7 +107,7 @@ A finished attempt's reader drains the rest of the body (usage and `[DONE]`) so 
 
 ## Stop strings
 
-Engines get `stop_token_ids` only. The gateway's `StopMatcher` sees the committed text in order across attempts, holds back the longest suffix that could still become a stop string, and on a match truncates (or keeps the stop string with `include_stop_str_in_output`), finishes with `finish_reason: "stop"` and `stop_reason: <string>`, and aborts the attempt. A stop string half sent by one replica and completed by the next still stops the stream. When several stop strings complete in the same piece of text, the earliest-starting one wins.
+Engines get `stop_token_ids` only. The gateway's `StopMatcher` sees the committed text in order across attempts, holds back the longest suffix that could still become a stop string, and on a match truncates (or keeps the stop string with `include_stop_str_in_output`), finishes with `finish_reason: "stop"` and `stop_reason: <string>`, and aborts the attempt. A stop string half sent by one replica and completed by the next still stops the stream. When several stop strings complete in the same piece of text, the one that ends first wins, then the first in the request's list, as in vLLM. With `min_tokens`, a stop string counts only if it ends after that many tokens. If the last of them comes in the same chunk as later ones, all of that chunk counts, because its text does not show where a token ends.
 
 ## Usage
 

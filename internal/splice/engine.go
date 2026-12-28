@@ -754,9 +754,14 @@ func (s *session) accept(a *attempt, ids []int, text string, final bool) {
 	s.emit(text, newIDs)
 }
 
-// emit runs text through the stop matcher and on to the client.
+// emit runs text through the stop matcher and on to the client. Stop strings
+// count after min_tokens.
 func (s *session) emit(text string, ids []int) {
 	s.text.WriteString(text)
+	if n := s.req.MinTokens; n > 0 && len(s.committed) <= n {
+		s.deliver(s.stop.Skip(text), ids)
+		return
+	}
 	out, matched, stop := s.stop.Feed(text)
 	s.deliver(out, ids)
 	if matched {
