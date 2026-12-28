@@ -287,6 +287,9 @@ type session struct {
 	failed   []string
 	splices  int
 	retries  int
+	// pinned is set for structured outputs. vLLM starts their grammar again
+	// for every request, so no other replica can continue one.
+	pinned bool
 
 	res        Result
 	started    time.Time
@@ -309,6 +312,8 @@ func (e *Engine) Run(ctx context.Context, req *Request, snk Sink) *Result {
 		started: time.Now(),
 	}
 	s.res.PromptTokens = len(s.prompt)
+	so := string(req.Rendered.Sampling["structured_outputs"])
+	s.pinned = so != "" && so != "null"
 	defer s.cleanup()
 	s.run()
 	return &s.res
@@ -610,7 +615,7 @@ func (s *session) canMove() bool {
 	if len(s.committed) == 0 {
 		used, limit = s.retries, s.e.cfg.MaxRetries
 	}
-	if used >= limit || s.remaining() <= 0 {
+	if used >= limit || s.pinned && len(s.committed) > 0 || s.remaining() <= 0 {
 		return false
 	}
 	ctx, cancel := context.WithCancel(s.ctx)
@@ -844,6 +849,10 @@ func (s *session) recordFailure(a *attempt, reason string, cause error) bool {
 			return false
 		}
 		return true
+	}
+	if s.pinned {
+		s.fail(fmt.Errorf("a structured output cannot continue on another replica: %w", cause), http.StatusBadGateway)
+		return false
 	}
 	s.splices++
 	s.res.Failovers++

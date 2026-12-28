@@ -474,6 +474,46 @@ func TestZeroBudgetsAllowNoSecondCall(t *testing.T) {
 	}
 }
 
+// A new engine request starts the grammar again, which would put a second
+// document after the first part.
+func TestStructuredOutputIsNotSpliced(t *testing.T) {
+	for _, c := range []struct {
+		name, first, finish string // the first replica's answer
+		drain               bool
+		text                string // the client's
+		calls               int32
+	}{
+		{"fails before output", "", "error", false, "{}", 2},
+		{"fails after output", "{", "error", false, "{", 1},
+		{"drains after output", "{", "", true, "{}", 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var calls atomic.Int32
+			var g *Gateway
+			g = serve(t, Config{}, splice.Config{MaxSplices: 2, MaxRetries: 2, DrainGrace: 10 * time.Millisecond}, replica{
+				rendered: `{"token_ids":[1],"sampling_params":{"max_tokens":9,"structured_outputs":{"json_object":true}}}`,
+				generate: func(w http.ResponseWriter, r *http.Request) {
+					if calls.Add(1) > 1 {
+						sendChunk(w, []int{2, 3}, "{}", "stop")
+						return
+					}
+					sendChunk(w, []int{2}, c.first, c.finish)
+					if c.drain {
+						u := "http://" + r.Host
+						g.pool.Update([]balance.Endpoint{{Name: "a", URL: u, Terminating: true}, {Name: "b", URL: u, Ready: true}})
+						time.Sleep(60 * time.Millisecond)
+						sendChunk(w, []int{3}, "}", "stop")
+					}
+				},
+			})
+			got := ask(g)
+			if got.Text != c.text || calls.Load() != c.calls || (got.Error == "") != (c.text == "{}") {
+				t.Fatalf("text %q, %d calls, error %q", got.Text, calls.Load(), got.Error)
+			}
+		})
+	}
+}
+
 func TestFirstTokenTimeoutCoversHeaders(t *testing.T) {
 	sc := splice.Config{MaxRetries: 1, FirstTokenTimeout: 40 * time.Millisecond}
 	got := ask(serve(t, Config{}, sc, replica{rendered: upTo(1), generate: func(w http.ResponseWriter, r *http.Request) {
