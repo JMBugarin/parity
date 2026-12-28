@@ -8,12 +8,15 @@ Run the [continuity tests and local Kubernetes demo](docs/e1.md). See [docs/guar
 
 ## Measured results
 
+Nothing here has run on a GPU yet. [E3](docs/e3.md), the comparison on a GPU, has no
+measurement.
+
 [Hosted CI](https://github.com/JMBugarin/parity/actions/runs/52179211266) passed
 10,000 deterministic streams, detected seven deliberately broken variants and
 survived three Kubernetes pod interruptions. In [480 simulated failovers](docs/e2.md),
 the median client gap at 8,192 tokens fell from 418–422 ms to 9–11 ms when the
 replacement had cached the original prompt. The timing model charges 50 µs per
-uncached token. These numbers do not measure GPU inference.
+uncached token.
 
 ## What a failover looks like
 
