@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 // Config sets the model identity, the latency model and the defaults of one
@@ -101,6 +102,7 @@ func New(cfg Config) *Server {
 	s.mux.HandleFunc("POST /inference/v1/generate", s.handleGenerate)
 	s.mux.HandleFunc("POST /inference/v1/abort_requests", s.handleAbort)
 	s.mux.HandleFunc("POST /v1/chat/completions", s.handleChat)
+	s.mux.HandleFunc("POST /v1/completions/derender", s.handleDerender)
 	s.mux.HandleFunc("POST /detokenize", s.handleDetokenize)
 	s.mux.HandleFunc("POST /tokenize", s.handleTokenize)
 	s.mux.HandleFunc("GET /health", s.handleHealth)
@@ -207,6 +209,74 @@ func (s *Server) handleDetokenize(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	// Like vLLM's /detokenize, special tokens are not skipped.
 	_ = json.NewEncoder(w).Encode(map[string]string{"prompt": s.Vocab.Decode(req.Tokens, false)})
+}
+
+type decodeWindow struct {
+	IDs    []int `json:"prev_token_ids"`
+	Prefix int   `json:"prefix_offset"`
+	Read   int   `json:"read_offset"`
+}
+
+func (s *Server) handleDerender(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Model  string
+		Prompt []int         `json:"prompt_token_ids"`
+		State  *decodeWindow `json:"stream_state"`
+		Params struct {
+			Skip *bool `json:"skip_special_tokens"`
+		} `json:"completion_request"`
+		Chunk struct {
+			Choices []struct {
+				IDs []int `json:"token_ids"`
+			}
+		} `json:"generate_chunk"`
+	}
+	if json.NewDecoder(r.Body).Decode(&req) != nil || len(req.Chunk.Choices) != 1 {
+		writeError(w, 400, "invalid derender request")
+		return
+	}
+	if req.Model != "" && req.Model != s.cfg.ModelName {
+		writeError(w, 404, "unknown model")
+		return
+	}
+	skip := req.Params.Skip == nil || *req.Params.Skip
+	keep := func(id int) bool { return id >= 0 && id < s.Vocab.Size() && !(skip && s.Vocab.Tokens[id].Special) }
+	st := req.State
+	if st == nil {
+		st = &decodeWindow{IDs: []int{}}
+		for _, id := range req.Prompt[max(0, len(req.Prompt)-7):] {
+			if keep(id) {
+				st.IDs = append(st.IDs, id)
+			}
+		}
+		st.Read = len(st.IDs)
+		st.Prefix = max(0, st.Read-5)
+	}
+	if st.Prefix < 0 || st.Prefix > st.Read || st.Read > len(st.IDs) {
+		writeError(w, 400, "invalid decode offsets")
+		return
+	}
+	var text strings.Builder
+	for _, id := range req.Chunk.Choices[0].IDs {
+		// Rebase the window after each token, keeping the last emitted
+		// group as context and any incomplete character following it.
+		st.IDs = st.IDs[st.Prefix:]
+		st.Read -= st.Prefix
+		st.Prefix = 0
+		if !keep(id) {
+			continue
+		}
+		st.IDs = append(st.IDs, id)
+		before := utf8.RuneCountInString(s.Vocab.Decode(st.IDs[:st.Read], false))
+		now := []rune(s.Vocab.Decode(st.IDs, false))
+		if len(now) > before && now[len(now)-1] != utf8.RuneError {
+			text.WriteString(string(now[before:]))
+			st.IDs = st.IDs[st.Read:]
+			st.Read = len(st.IDs)
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"chunk": map[string]any{"choices": []any{map[string]any{"index": 0, "text": text.String()}}}, "stream_state": st})
 }
 
 func (s *Server) handleAbort(w http.ResponseWriter, r *http.Request) {

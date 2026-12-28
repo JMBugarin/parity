@@ -425,12 +425,7 @@ func TestExtraCount(t *testing.T) {
 			return
 		}
 		sendChunk(w, []int{3}, "", "stop")
-	}, detokenize: func(ids []int) string {
-		if len(ids) == 1 {
-			return "P"
-		}
-		return "Pa"
-	}})
+	}, derender: func([]int) (string, bool) { return "a", false }})
 	seen := &cuts{Metrics: g.metrics}
 	g.engine = splice.NewEngine(splice.Config{MaxSplices: 1, VerifySplice: true}, g.up, g.pool, seen, nil)
 	defer g.engine.Wait()
@@ -506,7 +501,7 @@ func TestLiveResetEvidence(t *testing.T) {
 			sendChunk(w, []int{2}, "a", "")
 		}
 		sendChunk(w, []int{3}, "", "stop")
-	}, detokenize: func(ids []int) string { return "P" + strings.Repeat("a", len(ids)-1) }}
+	}, derender: func([]int) (string, bool) { return "a", false }}
 	tr := &capture{RoundTripper: &upstream.FaultTransport{Base: inMemory{e}}}
 	up := upstream.New(upstream.Options{Transport: tr})
 	pool := balance.NewPool(balance.Options{})

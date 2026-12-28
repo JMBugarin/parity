@@ -10,14 +10,13 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"regexp"
+
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -33,7 +32,7 @@ type Upstream interface {
 	Health(context.Context, string) error
 	Generate(ctx context.Context, base string, body []byte, hdr http.Header) (*upstream.Stream, error)
 	Abort(ctx context.Context, base string, ids ...string) error
-	Detokenize(ctx context.Context, base, model string, ids []int) (string, error)
+	Derender(context.Context, string, upstream.DerenderRequest) (upstream.DerenderResult, error)
 }
 
 // Lease is a replica held for one attempt.
@@ -98,7 +97,7 @@ type Config struct {
 	// OutputMode is "text" (vLLM detokenizes) or "tokens" (the gateway
 	// renders placeholder text, for engines without a tokenizer).
 	OutputMode string
-	// VerifySplice checks the committed text against /detokenize on the
+	// VerifySplice checks the committed text against /v1/completions/derender on the
 	// new replica at every splice. An attempt whose text cannot be checked
 	// is abandoned.
 	VerifySplice bool
@@ -240,18 +239,13 @@ type attempt struct {
 	firstAt   time.Time
 	lastAt    time.Time
 
-	verify    chan verdict
-	names     map[int]string
-	ptailText *string
-	cut       *cut
+	verify chan verdict
+	cut    *cut
 }
 
-// cut tracks the decoded and streamed prefixes of a verified attempt.
 type cut struct {
-	base  string // decode at the cut, before new tokens
-	chars int    // in the prompt after the text sent, with replacement characters
-	sent  string // before the resume
-	raw   string // the replica's text since the resume
+	state              json.RawMessage
+	sent, raw, decoded string
 }
 
 func (a *attempt) abandon() {
@@ -266,11 +260,8 @@ func (a *attempt) release() {
 }
 
 type verdict struct {
-	decoded  string
-	missing  string
-	cut      int
-	conflict bool
-	err      error
+	upstream.DerenderResult
+	err error
 }
 
 type session struct {
@@ -484,10 +475,9 @@ func (s *session) start(lease Lease) (*attempt, error) {
 	if n > 1 && len(s.committed) > 0 && s.e.cfg.OutputMode == "text" && s.e.cfg.VerifySplice && mut != MutNaiveText {
 		a.verify = make(chan verdict, 1)
 		committed := slices.Clone(s.committed)
-		sent := s.text.String()
 		s.e.bg.Go(func() {
-			d, err := s.visible(a, committed, sent, true)
-			a.verify <- verdict{decoded: d, err: err}
+			d, err := s.derender(a, committed, nil)
+			a.verify <- verdict{d, err}
 		})
 	}
 
@@ -717,7 +707,7 @@ func (s *session) handle(a *attempt, ev event) (done, next bool) {
 			return true, true
 		}
 	}
-	if a.cut != nil && (text != "" || final) {
+	if a.cut != nil {
 		var err error
 		if text, err = s.repairCut(a, ids, text, finish); err != nil {
 			return s.failover(a, "verify", err), true
@@ -909,209 +899,73 @@ func (s *session) abortAsync(a *attempt, why string) {
 	s.e.bg.Go(func() { s.abortSync(a, why) })
 }
 
-// A name in a batch decode is only a candidate. Check the token itself
-// before removing it, then decode again so bytes on either side can join.
-var special = regexp.MustCompile(`<[^<>\s]+>|\[[^\[\]\s]+\]`)
-
-func (s *session) visible(a *attempt, ids []int, observed string, boundary bool) (string, error) {
-	d, err := s.decodeOutput(a, ids)
-	skip, set := s.req.Rendered.Bool("skip_special_tokens")
-	if err != nil || set && !skip || !special.MatchString(d) || d == observed {
-		return d, err
-	}
-	if a.names == nil {
-		a.names = make(map[int]string)
-	}
-	var kept []int
-	for i, id := range ids {
-		name, ok := a.names[id]
-		if !ok {
-			one, err := s.e.up.Detokenize(a.ctx, a.lease.URL(), s.req.Model, []int{id})
-			if err != nil {
-				return "", err
-			}
-			if one != "" && special.FindString(one) == one {
-				name = one
-			}
-			a.names[id] = name
-		}
-		if name == "" || !boundary && a.cut.chars > 0 && strings.Contains(observed, name) {
-			kept = append(kept, id)
-			continue
-		}
-		if boundary || a.cut.chars == 0 {
-			// A trailing name might instead be delayed literal text. A
-			// replacement immediately before it may hide a split character.
-			before, err := s.decodeOutput(a, kept)
-			if err != nil {
-				return "", err
-			}
-			if strings.HasPrefix(observed, before+name) {
-				kept = append(kept, id)
-				continue
-			}
-			if boundary && strings.HasPrefix(before, observed) && !endsInside(before) {
-				return "", fmt.Errorf("ambiguous held token at %d", i)
-			}
-		}
-	}
-	if len(kept) == len(ids) {
-		return d, nil
-	}
-	// A slow decoder may have swallowed an entire literal name. If the
-	// unfiltered decode also explains the stream, neither reading is safe.
-	if !boundary && a.cut.chars > 0 {
-		if want, ok := strings.CutPrefix(d, a.cut.sent); ok && slices.Contains(a.cut.readings(want), want) {
-			return "", errors.New("ambiguous special token after split character")
-		}
-	}
-	return s.decodeOutput(a, kept)
-}
-
-func judge(decoded, sent string) verdict {
-	rest, ok := strings.CutPrefix(decoded, sent)
-	if endsInside(decoded) {
-		if !ok {
-			return verdict{cut: 1, conflict: true}
-		}
-		return verdict{cut: max(1, utf8.RuneCountInString(rest))}
-	}
-	if !ok {
-		return verdict{conflict: true}
-	}
-	return verdict{missing: rest}
+func (s *session) derender(a *attempt, ids []int, state json.RawMessage) (upstream.DerenderResult, error) {
+	return s.e.up.Derender(a.ctx, a.lease.URL(), upstream.DerenderRequest{
+		Model: s.req.Model, RequestID: a.engineID, Prompt: s.prompt, Rendered: s.req.Rendered, IDs: ids, State: state,
+	})
 }
 
 func (s *session) applyVerdict(a *attempt, v verdict) error {
-	sent := s.text.String()
-	d := v.decoded
 	if v.err != nil {
 		s.e.obs.Reconciled("verify_error")
 		return fmt.Errorf("could not check the resume point: %w", v.err)
 	}
-	v = judge(d, sent)
-	if v.conflict {
+	missing, ok := strings.CutPrefix(v.Text, s.text.String())
+	if !ok {
 		s.e.obs.Reconciled("conflict")
-		if d == "" || v.cut > 0 || strings.ReplaceAll(sent, " .", ".") != d {
-			s.e.obs.Violation("text_conflict")
-			return errors.New("resume point does not match committed text")
-		}
+		s.e.obs.Violation("text_conflict")
+		return errors.New("resume point does not match committed text")
 	}
-	if v.cut > 0 {
-		s.e.obs.Reconciled("mid_char")
-	}
-	if v.missing != "" {
+	if missing != "" {
 		s.e.obs.Reconciled("missing_suffix")
 		if mut != MutNoMissingSuffix {
-			s.emit(v.missing, nil)
+			s.emit(missing, nil)
 		}
 	}
-	a.cut = &cut{base: d, chars: v.cut, sent: s.text.String()}
+	if v.Inside {
+		s.e.obs.Reconciled("mid_char")
+		a.cut = &cut{state: v.State, sent: s.text.String()}
+	}
 	return nil
 }
 
-// Compare every resumed emission, including an empty finish. The engine
-// can lag the decode until the finish, but can never get ahead of it.
+// A fast decoder may echo the prompt. A slow decoder may omit initial
+// characters. Repeated text can match both a prefix and the whole delta.
+func (c *cut) alignment() (level, valid bool) {
+	if c.raw == "" {
+		return false, true
+	}
+	for j := range c.decoded + "." {
+		part := c.decoded[:j]
+		if strings.HasSuffix(part, c.raw) || strings.HasSuffix(c.raw, c.sent+part) {
+			return j == len(c.decoded), true
+		}
+	}
+	return false, false
+}
+
 func (s *session) repairCut(a *attempt, ids []int, text, finish string) (string, error) {
 	c := a.cut
-	c.raw += text
-	final := ended(finish)
-	all := slices.Concat(s.committed, s.tentative, ids)
 	if finish == "stop" && !s.req.IncludeStop && len(ids) > 0 {
-		all = all[:len(all)-1]
+		ids = ids[:len(ids)-1]
 	}
-	decoded, err := s.wholeText(a, all)
+	d, err := s.derender(a, ids, c.state)
 	if err != nil {
 		s.e.obs.Reconciled("verify_error")
 		return "", err
 	}
-	since := s.text.String()[len(c.sent):]
-	var fits []string
-	if c.chars == 0 {
-		if want, ok := strings.CutPrefix(decoded, c.base); ok && strings.HasPrefix(want, c.raw) && (!final || c.raw == want) {
-			fits = []string{c.raw}
-		}
-	} else if want, ok := strings.CutPrefix(decoded, c.sent); ok {
-		for _, r := range c.readings(want) {
-			if strings.HasPrefix(r, since) && (!final || r == want) && !slices.Contains(fits, r) {
-				fits = append(fits, r)
-			}
-		}
-	}
-	if len(fits) == 0 {
+	c.state = d.State
+	c.raw += text
+	c.decoded += d.Text
+	level, ok := c.alignment()
+	if !ok {
 		s.e.obs.Violation("text_conflict")
 		return "", errors.New("resumed text does not match its tokens")
 	}
-	out := fits[0]
-	for _, r := range fits[1:] {
-		for !strings.HasPrefix(r, out) {
-			_, n := utf8.DecodeLastRuneInString(out)
-			out = out[:len(out)-n]
-		}
+	if level {
+		a.cut = nil
 	}
-	return out[len(since):], nil
-}
-
-// readings returns the parts of want, the decoded text after a resume, that the
-// replica's text can stand for. vLLM's fast detokenizer sends the whole prompt
-// first. The slow one leaves out what the prompt has after the text sent.
-func (c *cut) readings(want string) (out []string) {
-	chars := 0
-	for i := range want + "." {
-		if chars <= c.chars && strings.HasPrefix(want[i:], c.raw) {
-			out = append(out, want[:i+len(c.raw)])
-		}
-		if before, ok := strings.CutSuffix(c.raw, want[:i]); ok && i > 0 && strings.HasSuffix(before, c.sent) {
-			out = append(out, want[:i])
-		}
-		chars++
-	}
-	return out
-}
-
-// wholeText decodes the tokens up to the last one that ends a character, which
-// is how far vLLM sends text. The limit only bounds the calls: one to three are
-// normal.
-func (s *session) wholeText(a *attempt, ids []int) (string, error) {
-	const limit = 32
-	for n := len(ids); n > 0; n-- {
-		if len(ids)-n == limit {
-			return "", fmt.Errorf("the last %d tokens end inside a character", limit)
-		}
-		d, err := s.visible(a, ids[:n], a.cut.sent+a.cut.raw, false)
-		if err != nil || !endsInside(d) {
-			return d, err
-		}
-	}
-	return "", nil
-}
-
-// endsInside reports whether a decoded text stops inside a character.
-func endsInside(s string) bool { return strings.HasSuffix(s, "\uFFFD") }
-
-// decodeOutput detokenizes output tokens in the context of the prompt's
-// tail, so tokenizers that drop a leading space at the start of a sequence
-// decode the same way they do mid-stream.
-func (s *session) decodeOutput(a *attempt, out []int) (string, error) {
-	ptail := s.prompt[len(s.prompt)-min(4, len(s.prompt)):]
-	ctx, l := a.ctx, a.lease
-	pt := a.ptailText
-	if pt == nil {
-		t, err := s.e.up.Detokenize(ctx, l.URL(), s.req.Model, ptail)
-		if err != nil {
-			return "", err
-		}
-		pt = &t
-		a.ptailText = pt
-	}
-	full, err := s.e.up.Detokenize(ctx, l.URL(), s.req.Model, append(append([]int(nil), ptail...), out...))
-	if err != nil {
-		return "", err
-	}
-	if strings.HasPrefix(full, *pt) && !strings.Contains(*pt, "\uFFFD") {
-		return full[len(*pt):], nil
-	}
-	return s.e.up.Detokenize(ctx, l.URL(), s.req.Model, out)
+	return d.Text, nil
 }
 
 // placeholder renders tokens as text for engines that return token IDs

@@ -238,30 +238,6 @@ func (c *Client) Abort(ctx context.Context, base string, ids ...string) error {
 	return resp.Body.Close()
 }
 
-// Detokenize decodes token IDs with the replica's tokenizer. vLLM's endpoint
-// does not skip special tokens.
-func (c *Client) Detokenize(ctx context.Context, base, model string, ids []int) (string, error) {
-	body, _ := json.Marshal(map[string]any{"model": model, "tokens": ids})
-	resp, err := c.post(ctx, c.call, base+"/detokenize", body, nil)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	var out struct {
-		Prompt *string `json:"prompt"`
-		Error  any     `json:"error"`
-	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, (64<<20)+1))
-	if err != nil {
-		return "", classify(err)
-	}
-	if len(b) > 64<<20 || json.Unmarshal(b, &out) != nil || out.Prompt == nil || out.Error != nil {
-		err = errors.New("invalid detokenize response")
-		return "", &Error{Kind: KindDecode, Err: err}
-	}
-	return *out.Prompt, nil
-}
-
 // Models fetches GET /v1/models.
 func (c *Client) Models(ctx context.Context, base string) (int, []byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/v1/models", nil)

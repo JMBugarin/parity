@@ -186,7 +186,7 @@ func TestStatusAndConnectErrors(t *testing.T) {
 	}
 }
 
-func TestAbortAndDetokenize(t *testing.T) {
+func TestAbortAndDerender(t *testing.T) {
 	var gotAbort []string
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -196,8 +196,8 @@ func TestAbortAndDetokenize(t *testing.T) {
 			}
 			_ = json.NewDecoder(r.Body).Decode(&v)
 			gotAbort = v.RequestIDs
-		case "/detokenize":
-			_, _ = io.WriteString(w, `{"prompt":"Three colors could"}`)
+		case "/v1/completions/derender":
+			_, _ = io.WriteString(w, `{"chunk":{"choices":[{"index":0,"text":"Three colors could"}]},"stream_state":{"prev_token_ids":[1410],"prefix_offset":0,"read_offset":1}}`)
 		}
 	}))
 	defer ts.Close()
@@ -208,9 +208,9 @@ func TestAbortAndDetokenize(t *testing.T) {
 	if len(gotAbort) != 1 || gotAbort[0] != "generate-tokens-x-a1" {
 		t.Fatalf("abort ids %q", gotAbort)
 	}
-	s, err := c.Detokenize(context.Background(), ts.URL, "m", []int{19641, 7987, 1410})
-	if err != nil || s != "Three colors could" {
-		t.Fatalf("detokenize %q %v", s, err)
+	s, err := c.Derender(context.Background(), ts.URL, DerenderRequest{Model: "m", IDs: []int{19641, 7987, 1410}})
+	if err != nil || s.Text != "Three colors could" {
+		t.Fatalf("derender %+v %v", s, err)
 	}
 }
 

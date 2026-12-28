@@ -2,6 +2,8 @@
 
 Checked 2026-11-20 against the pinned releases, both from source and against a running vLLM.
 
+[Twelve streaming derender calls](derender.jsonl) were recorded on December 28, 2026 from the same server.
+
 ## Pins
 
 | Component | Version | Commit or digest |
