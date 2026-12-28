@@ -2,6 +2,7 @@ package sse
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net/http"
 	"strconv"
@@ -10,14 +11,17 @@ import (
 // Writer frames events onto an io.Writer and flushes after each one when
 // the destination supports it.
 type Writer struct {
-	w   io.Writer
-	f   http.Flusher
-	buf bytes.Buffer
+	w     io.Writer
+	flush func() error
+	buf   bytes.Buffer
 }
 
 func NewWriter(w io.Writer) *Writer {
-	f, _ := w.(http.Flusher)
-	return &Writer{w: w, f: f}
+	sw := &Writer{w: w}
+	if rw, ok := w.(http.ResponseWriter); ok {
+		sw.flush = http.NewResponseController(rw).Flush
+	}
+	return sw
 }
 
 // Encode appends the wire form of ev to dst. CR and CRLF inside Data are
@@ -68,8 +72,11 @@ func (w *Writer) Write(ev Event) error {
 	if _, err := w.w.Write(w.buf.Bytes()); err != nil {
 		return err
 	}
-	if w.f != nil {
-		w.f.Flush()
+	if w.flush == nil {
+		return nil
+	}
+	if err := w.flush(); !errors.Is(err, http.ErrNotSupported) {
+		return err
 	}
 	return nil
 }

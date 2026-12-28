@@ -1,0 +1,59 @@
+=== RUN   TestLiveVLLM
+    live_test.go:117: 1 token per event             22 tokens,  47 streams: "🪐🧬🫠🪐🦤🫨🪿🧬", stop
+    live_test.go:112: 2 tokens per event, 1:die@5:
+         got "🪐🧬🫠user\nReply with only these characters: 🪐🧬🫠🪐🦤🫨🪿🧬\nassistant\n<think>\n\n</think>\n\n🪐🧬🫠🪐🦤🫨🪿🧬" [9284 103 238 123908 105 9284 104 254 9284 103 238 123918 97 9284 104 101 9284 103 123 123908 105 151645], finish "stop" <nil>, error ""
+        want "🪐🧬🫠🪐🦤🫨🪿🧬" [9284 103 238 123908 105 9284 104 254 9284 103 238 123918 97 9284 104 101 9284 103 123 123908 105 151645], finish "stop" <nil>
+    live_test.go:112: 2 tokens per event, 1:die@5;2:die@3:
+         got "🪐🧬🫠user\nReply with only these characters: 🪐🧬🫠🪐🦤🫨🪿🧬\nassistant\n<think>\n\n</think>\n\n🪐🧬🫠🪐🦤user\nReply with only these characters: 🪐🧬🫠🪐🦤🫨🪿🧬\nassistant\n<think>\n\n</think>\n\n🪐🧬🫠🪐🦤🫨🪿🧬" [9284 103 238 123908 105 9284 104 254 9284 103 238 123918 97 9284 104 101 9284 103 123 123908 105 151645], finish "stop" <nil>, error ""
+        want "🪐🧬🫠🪐🦤🫨🪿🧬" [9284 103 238 123908 105 9284 104 254 9284 103 238 123918 97 9284 104 101 9284 103 123 123908 105 151645], finish "stop" <nil>
+    live_test.go:112: 2 tokens per event, 1:die@9:
+         got "🪐🧬🫠🪐🦤🫨user\nReply with only these characters: 🪐🧬🫠🪐🦤🫨🪿🧬\nassistant\n<think>\n\n</think>\n\n🪐🧬🫠🪐🦤🫨🪿🧬" [9284 103 238 123908 105 9284 104 254 9284 103 238 123918 97 9284 104 101 9284 103 123 123908 105 151645], finish "stop" <nil>, error ""
+        want "🪐🧬🫠🪐🦤🫨🪿🧬" [9284 103 238 123908 105 9284 104 254 9284 103 238 123918 97 9284 104 101 9284 103 123 123908 105 151645], finish "stop" <nil>
+    live_test.go:112: 2 tokens per event, 1:die@9;2:die@1:
+         got "🪐🧬🫠🪐🦤🫨user\nReply with only these characters: 🪐🧬🫠🪐🦤🫨🪿🧬\nassistant\n<think>\n\n</think>\n\n🪐🧬🫠🪐🦤🫨🪿🧬" [9284 103 238 123908 105 9284 104 254 9284 103 238 123918 97 9284 104 101 9284 103 123 123908 105 151645], finish "stop" <nil>, error ""
+        want "🪐🧬🫠🪐🦤🫨🪿🧬" [9284 103 238 123908 105 9284 104 254 9284 103 238 123918 97 9284 104 101 9284 103 123 123908 105 151645], finish "stop" <nil>
+    live_test.go:117: 2 tokens per event            22 tokens,  25 streams: "🪐🧬🫠🪐🦤🫨🪿🧬", stop
+    live_test.go:112: 3 tokens per event, 1:die@1;2:die@2:
+         got "🪐user\nReply with only these characters: 🪐🧬🫠🪐🦤🫨🪿🧬\nassistant\n<think>\n\n</think>\n\n🪐🧬🫠🪐🦤🫨🪿🧬" [9284 103 238 123908 105 9284 104 254 9284 103 238 123918 97 9284 104 101 9284 103 123 123908 105 151645], finish "stop" <nil>, error ""
+        want "🪐🧬🫠🪐🦤🫨🪿🧬" [9284 103 238 123908 105 9284 104 254 9284 103 238 123918 97 9284 104 101 9284 103 123 123908 105 151645], finish "stop" <nil>
+    live_test.go:112: 3 tokens per event, 1:die@2:
+         got "🪐user\nReply with only these characters: 🪐🧬🫠🪐🦤🫨🪿🧬\nassistant\n<think>\n\n</think>\n\n🪐🧬🫠🪐🦤🫨🪿🧬" [9284 103 238 123908 105 9284 104 254 9284 103 238 123918 97 9284 104 101 9284 103 123 123908 105 151645], finish "stop" <nil>, error ""
+        want "🪐🧬🫠🪐🦤🫨🪿🧬" [9284 103 238 123908 105 9284 104 254 9284 103 238 123918 97 9284 104 101 9284 103 123 123908 105 151645], finish "stop" <nil>
+    live_test.go:112: 3 tokens per event, 1:die@2;2:die@3:
+         got "🪐user\nReply with only these characters: 🪐🧬🫠🪐🦤🫨🪿🧬\nassistant\n<think>\n\n</think>\n\n🪐🧬🫠🪐🦤🫨🪿🧬" [9284 103 238 123908 105 9284 104 254 9284 103 238 123918 97 9284 104 101 9284 103 123 123908 105 151645], finish "stop" <nil>, error ""
+        want "🪐🧬🫠🪐🦤🫨🪿🧬" [9284 103 238 123908 105 9284 104 254 9284 103 238 123918 97 9284 104 101 9284 103 123 123908 105 151645], finish "stop" <nil>
+    live_test.go:112: 3 tokens per event, 1:die@3:
+         got "🪐🧬user\nReply with only these characters: 🪐🧬🫠🪐🦤🫨🪿🧬\nassistant\n<think>\n\n</think>\n\n🪐🧬🫠🪐🦤🫨🪿🧬" [9284 103 238 123908 105 9284 104 254 9284 103 238 123918 97 9284 104 101 9284 103 123 123908 105 151645], finish "stop" <nil>, error ""
+        want "🪐🧬🫠🪐🦤🫨🪿🧬" [9284 103 238 123908 105 9284 104 254 9284 103 238 123918 97 9284 104 101 9284 103 123 123908 105 151645], finish "stop" <nil>
+    live_test.go:112: 3 tokens per event, 1:die@3;2:die@1:
+         got "🪐🧬user\nReply with only these characters: 🪐🧬🫠🪐🦤🫨🪿🧬\nassistant\n<think>\n\n</think>\n\n🪐🧬🫠🪐🦤🫨🪿🧬" [9284 103 238 123908 105 9284 104 254 9284 103 238 123918 97 9284 104 101 9284 103 123 123908 105 151645], finish "stop" <nil>, error ""
+        want "🪐🧬🫠🪐🦤🫨🪿🧬" [9284 103 238 123908 105 9284 104 254 9284 103 238 123918 97 9284 104 101 9284 103 123 123908 105 151645], finish "stop" <nil>
+    live_test.go:112: 3 tokens per event, 1:die@4:
+         got "🪐🧬🫠user\nReply with only these characters: 🪐🧬🫠🪐🦤🫨🪿🧬\nassistant\n<think>\n\n</think>\n\n🪐🧬🫠🪐🦤🫨🪿🧬" [9284 103 238 123908 105 9284 104 254 9284 103 238 123918 97 9284 104 101 9284 103 123 123908 105 151645], finish "stop" <nil>, error ""
+        want "🪐🧬🫠🪐🦤🫨🪿🧬" [9284 103 238 123908 105 9284 104 254 9284 103 238 123918 97 9284 104 101 9284 103 123 123908 105 151645], finish "stop" <nil>
+    live_test.go:112: 3 tokens per event, 1:die@4;2:die@2:
+         got "🪐🧬🫠user\nReply with only these characters: 🪐🧬🫠🪐🦤🫨🪿🧬\nassistant\n<think>\n\n</think>\n\n🪐🧬🫠🪐🦤user\nReply with only these characters: 🪐🧬🫠🪐🦤🫨🪿🧬\nassistant\n<think>\n\n</think>\n\n🪐🧬🫠🪐🦤🫨🪿🧬" [9284 103 238 123908 105 9284 104 254 9284 103 238 123918 97 9284 104 101 9284 103 123 123908 105 151645], finish "stop" <nil>, error ""
+        want "🪐🧬🫠🪐🦤🫨🪿🧬" [9284 103 238 123908 105 9284 104 254 9284 103 238 123918 97 9284 104 101 9284 103 123 123908 105 151645], finish "stop" <nil>
+    live_test.go:112: 3 tokens per event, 1:die@5;2:die@3:
+         got "🪐🧬🫠🪐🦤🫨🪿user\nReply with only these characters: 🪐🧬🫠🪐🦤🫨🪿🧬\nassistant\n<think>\n\n</think>\n\n🪐🧬🫠🪐🦤🫨🪿🧬" [9284 103 238 123908 105 9284 104 254 9284 103 238 123918 97 9284 104 101 9284 103 123 123908 105 151645], finish "stop" <nil>, error ""
+        want "🪐🧬🫠🪐🦤🫨🪿🧬" [9284 103 238 123908 105 9284 104 254 9284 103 238 123918 97 9284 104 101 9284 103 123 123908 105 151645], finish "stop" <nil>
+    live_test.go:117: 3 tokens per event            22 tokens,  17 streams: "🪐🧬🫠🪐🦤🫨🪿🧬", stop
+    live_test.go:112: 5 tokens per event, 1:die@1;2:die@2:
+         got "🪐🧬user\nReply with only these characters: 🪐🧬🫠🪐🦤🫨🪿🧬\nassistant\n<think>\n\n</think>\n\n🪐🧬🫠🪐🦤🫨🪿🧬" [9284 103 238 123908 105 9284 104 254 9284 103 238 123918 97 9284 104 101 9284 103 123 123908 105 151645], finish "stop" <nil>, error ""
+        want "🪐🧬🫠🪐🦤🫨🪿🧬" [9284 103 238 123908 105 9284 104 254 9284 103 238 123918 97 9284 104 101 9284 103 123 123908 105 151645], finish "stop" <nil>
+    live_test.go:112: 5 tokens per event, 1:die@2:
+         got "🪐🧬user\nReply with only these characters: 🪐🧬🫠🪐🦤🫨🪿🧬\nassistant\n<think>\n\n</think>\n\n🪐🧬🫠🪐🦤🫨🪿🧬" [9284 103 238 123908 105 9284 104 254 9284 103 238 123918 97 9284 104 101 9284 103 123 123908 105 151645], finish "stop" <nil>, error ""
+        want "🪐🧬🫠🪐🦤🫨🪿🧬" [9284 103 238 123908 105 9284 104 254 9284 103 238 123918 97 9284 104 101 9284 103 123 123908 105 151645], finish "stop" <nil>
+    live_test.go:112: 5 tokens per event, 1:die@2;2:die@3:
+         got "🪐🧬user\nReply with only these characters: 🪐🧬🫠🪐🦤🫨🪿🧬\nassistant\n<think>\n\n</think>\n\n🪐🧬🫠🪐🦤🫨user\nReply with only these characters: 🪐🧬🫠🪐🦤🫨🪿🧬\nassistant\n<think>\n\n</think>\n\n🪐🧬🫠🪐🦤🫨🪿🧬" [9284 103 238 123908 105 9284 104 254 9284 103 238 123918 97 9284 104 101 9284 103 123 123908 105 151645], finish "stop" <nil>, error ""
+        want "🪐🧬🫠🪐🦤🫨🪿🧬" [9284 103 238 123908 105 9284 104 254 9284 103 238 123918 97 9284 104 101 9284 103 123 123908 105 151645], finish "stop" <nil>
+    live_test.go:117: 5 tokens per event            22 tokens,  11 streams: "🪐🧬🫠🪐🦤🫨🪿🧬", stop
+    live_test.go:119: 100 streams, 23 retries, 92 splices, 0 of them inside a character
+    live_test.go:131: json, none     "{\n  \"age\": 25,\n  \"name\": \"John Doe Jones Jr. (25 years old, born on 2000-05-12, nationality: US, gender: Male, occupation: Student, location: New York, city: New York", error ""
+    live_test.go:131: json, 1:die@0  "{\n  \"age\": 25,\n  \"name\": \"John Doe Jones Jr. (25 years old, born on 2000-05-12, nationality: US, gender: Male, occupation: Student, location: New York, city: New York", error ""
+    live_test.go:131: json, 1:die@1  "{\n", error "a structured output cannot continue on another replica: upstream reset: connection reset by peer"
+    live_test.go:131: json, 1:die@9  "{\n  \"age\": 25,\n", error "a structured output cannot continue on another replica: upstream reset: connection reset by peer"
+--- FAIL: TestLiveVLLM (235.55s)
+FAIL
+FAIL	github.com/JMBugarin/parity/internal/gateway	235.873s
+FAIL

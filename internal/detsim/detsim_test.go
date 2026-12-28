@@ -198,6 +198,12 @@ func TestParsePlan(t *testing.T) {
 	if p.For(1).Kind != "die" || p.For(1).At != 137 || p.For(2).Pause.Milliseconds() != 300 || p.For(5).Chunk != 3 || !p.For(5).Holdback {
 		t.Fatalf("plan %+v", p)
 	}
+	if f := p.For(1); f.Chunk != 3 || !f.Holdback {
+		t.Fatalf("defaults not merged into attempt 1: %+v", f)
+	}
+	if f := p.For(2); f.Kind != "stall" || f.Drip.Milliseconds() != 2 || f.Chunk != 3 {
+		t.Fatalf("attempt 2: %+v", f)
+	}
 	q, err := ParsePlan(p.String())
 	if err != nil || q.String() != p.String() {
 		t.Fatalf("round trip %q -> %q (%v)", p.String(), q.String(), err)

@@ -75,9 +75,9 @@ func (e *Error) Retryable() bool {
 var ErrDone = errors.New("upstream: done")
 
 type Options struct {
-	DialTimeout   time.Duration
-	HeaderTimeout time.Duration
-	// CallTimeout bounds render, abort and detokenize.
+	DialTimeout time.Duration
+	// CallTimeout bounds every call except Generate, which the caller
+	// bounds with its context.
 	CallTimeout  time.Duration
 	MaxEventSize int
 	Transport    http.RoundTripper
@@ -85,6 +85,7 @@ type Options struct {
 
 type Client struct {
 	stream  *http.Client
+	fresh   *http.Client
 	call    *http.Client
 	maxEv   int
 	timeout time.Duration
@@ -94,16 +95,12 @@ func NewTransport(o Options) *http.Transport {
 	if o.DialTimeout == 0 {
 		o.DialTimeout = 2 * time.Second
 	}
-	if o.HeaderTimeout == 0 {
-		o.HeaderTimeout = 15 * time.Second
-	}
 	return &http.Transport{
-		DialContext:           (&net.Dialer{Timeout: o.DialTimeout, KeepAlive: 15 * time.Second}).DialContext,
-		MaxIdleConns:          2048,
-		MaxIdleConnsPerHost:   512,
-		IdleConnTimeout:       90 * time.Second,
-		ResponseHeaderTimeout: o.HeaderTimeout,
-		DisableCompression:    true,
+		DialContext:         (&net.Dialer{Timeout: o.DialTimeout, KeepAlive: 15 * time.Second}).DialContext,
+		MaxIdleConns:        2048,
+		MaxIdleConnsPerHost: 512,
+		IdleConnTimeout:     4 * time.Second,
+		DisableCompression:  true,
 	}
 }
 
@@ -115,7 +112,16 @@ func New(o Options) *Client {
 	if o.CallTimeout == 0 {
 		o.CallTimeout = 5 * time.Second
 	}
+	// A new attempt must not burn the retry budget on another stale
+	// socket. Preserve custom transports (including fault injection).
+	fresh := tr
+	if transport, ok := tr.(*http.Transport); ok {
+		single := transport.Clone()
+		single.DisableKeepAlives = true
+		fresh = single
+	}
 	return &Client{
+		fresh:   &http.Client{Transport: fresh},
 		stream:  &http.Client{Transport: tr},
 		call:    &http.Client{Transport: tr, Timeout: o.CallTimeout},
 		maxEv:   o.MaxEventSize,
@@ -151,7 +157,17 @@ func (c *Client) post(ctx context.Context, hc *http.Client, url string, body []b
 		return nil, &Error{Kind: KindDecode, Err: err}
 	}
 	for k, v := range hdr {
+		// Forwarded client keys must never make generation replayable.
+		if strings.EqualFold(k, "Idempotency-Key") || strings.EqualFold(k, "X-Idempotency-Key") {
+			continue
+		}
 		req.Header[k] = v
+	}
+	// The short-call client posts only render, derender and abort.
+	// An empty slice permits net/http to replay a stale POST without
+	// sending a key on the wire. Generate uses the stream client.
+	if hc == c.call {
+		req.Header["Idempotency-Key"] = []string{}
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := hc.Do(req)
@@ -161,10 +177,7 @@ func (c *Client) post(ctx context.Context, hc *http.Client, url string, body []b
 		}
 		e := classify(err)
 		if e.Kind == KindReset || e.Kind == KindEOF {
-			var op *net.OpError
-			if errors.As(err, &op) && op.Op == "dial" {
-				e.Kind = KindConnect
-			}
+			e.Kind = KindConnect
 		}
 		return nil, e
 	}
@@ -203,7 +216,11 @@ type Stream struct {
 
 // Generate starts a streaming generation. The caller must Close the stream.
 func (c *Client) Generate(ctx context.Context, base string, body []byte, hdr http.Header) (*Stream, error) {
-	resp, err := c.post(ctx, c.stream, base+"/inference/v1/generate", body, hdr)
+	hc := c.stream
+	if n := hdr.Get("X-Parity-Attempt"); n != "" && n != "1" {
+		hc = c.fresh
+	}
+	resp, err := c.post(ctx, hc, base+"/inference/v1/generate", body, hdr)
 	if err != nil {
 		return nil, err
 	}
@@ -245,22 +262,19 @@ func (c *Client) Abort(ctx context.Context, base string, ids ...string) error {
 	return resp.Body.Close()
 }
 
-// Detokenize decodes token IDs with the replica's tokenizer. vLLM's endpoint
-// does not skip special tokens.
-func (c *Client) Detokenize(ctx context.Context, base, model string, ids []int) (string, error) {
-	body, _ := json.Marshal(map[string]any{"model": model, "tokens": ids})
-	resp, err := c.post(ctx, c.call, base+"/detokenize", body, nil)
+// Models fetches GET /v1/models.
+func (c *Client) Models(ctx context.Context, base string) (int, []byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/v1/models", nil)
 	if err != nil {
-		return "", err
+		return 0, nil, err
+	}
+	resp, err := c.call.Do(req)
+	if err != nil {
+		return 0, nil, err
 	}
 	defer resp.Body.Close()
-	var out struct {
-		Prompt string `json:"prompt"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<20)).Decode(&out); err != nil {
-		return "", &Error{Kind: KindDecode, Err: err}
-	}
-	return out.Prompt, nil
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	return resp.StatusCode, b, err
 }
 
 // Health probes GET /health.
