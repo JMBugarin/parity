@@ -99,8 +99,8 @@ def check(row, engine):
 
 
 def report(folder):
-    """The table and the slopes of docs/e2.md."""
-    cells, slopes = {size: [] for size in SIZES}, []
+    """The table and the slopes of docs/e2.md, then the words of README.md."""
+    cells, slopes, last = {size: [] for size in SIZES}, [], {False: [], True: []}
     for engine in ("detsim", "sim"):
         first, *rows = map(json.loads, (folder / (engine + ".jsonl")).read_text().splitlines())
         if first["engine"] != VERSIONS[engine]:
@@ -120,7 +120,9 @@ def report(folder):
                 cells[size].append(f"{points[-1][1]:.2f} / {p95:.2f}")
             slope = statistics.linear_regression(*zip(*points)).slope * 1000
             slopes.append(f"{engine} {'warm' if warm else 'cold'} slope: {slope:.3f} us/token")
-    return [f"| {size:,} | {' | '.join(cells[size])} |" for size in SIZES] + slopes
+            last[warm].append(round(points[-1][1]))
+    fell = " to ".join(f"{min(ends)}–{max(ends)} ms" for ends in last.values())
+    return [f"| {size:,} | {' | '.join(cells[size])} |" for size in SIZES] + slopes + ["fell from " + fell]
 
 
 def measure(engine, path):

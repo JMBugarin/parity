@@ -81,7 +81,7 @@ class ResumeGapTests(LocalTests):
             self.assertLess(row["gap_ms"], prefill + 100)
         (self.tmp / "sim.jsonl").write_text(path.read_text().replace(e2.VERSIONS["detsim"], e2.VERSIONS["sim"])
                                             .replace('"engine": "detsim"', '"engine": "sim"'))
-        self.assertEqual(len(e2.report(self.tmp)), 6)
+        self.assertEqual(len(e2.report(self.tmp)), 7)
 
         # Used engines still hold the prompts and the answers, so no request is valid.
         path.unlink()
@@ -107,7 +107,9 @@ class GapReportTests(unittest.TestCase):
         return Path(tmp.name)
 
     def test_report_checks_each_request(self):
-        self.assertEqual(e2.report(self.files())[5], "| 8,192 | 409.60 / 409.60 | 8.50 / 8.50 | 409.60 / 409.60 | 8.50 / 8.50 |")
+        lines = e2.report(self.files())
+        self.assertEqual(lines[5], "| 8,192 | 409.60 / 409.60 | 8.50 / 8.50 | 409.60 / 409.60 | 8.50 / 8.50 |")
+        self.assertEqual(lines[-1], "fell from 410–410 ms to 9–9 ms")  # From 8.501, not from 8.50.
         for changes in (dict(cached=8192), dict(cached=8160), dict(reprefill=8191), dict(engine="detsim")):
             with self.subTest(changes), self.assertRaisesRegex(ValueError, "unexpected engine, length or prefix hits"):
                 e2.report(self.files(**changes))

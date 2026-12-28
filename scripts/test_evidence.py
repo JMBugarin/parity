@@ -71,12 +71,10 @@ class EvidenceTests(unittest.TestCase):
         lines = e2.report(RAW / "E2")
         for line in lines[:6]:
             self.assertIn(line, doc)
-        cold, warm, llm_cold, llm_warm = (re.search(r"slope: (\S+)", line)[1] for line in lines[6:])
+        cold, warm, llm_cold, llm_warm = (re.search(r"slope: (\S+)", line)[1] for line in lines[6:10])
         self.assertIn(f"cold slopes were {cold} and {llm_cold} microseconds per token", doc)
         self.assertIn(f"Warm slopes were {warm} and {llm_warm}", doc)
-        last = [round(float(cell.split(" / ")[0])) for cell in lines[5].strip("| ").split(" | ")[1:]]
-        low, high = sorted((last[0], last[2])), sorted((last[1], last[3]))
-        self.assertIn(f"fell from {low[0]}–{low[1]} ms to {high[0]}–{high[1]} ms", README)
+        self.assertIn(lines[10], README)
 
     def test_e4(self):
         doc = flat("e4.md")
