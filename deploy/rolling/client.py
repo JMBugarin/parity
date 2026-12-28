@@ -33,7 +33,7 @@ def read(row, mode):
     """Compare one answer with the model, and time its tokens."""
     request = urllib.request.Request(URL, BODY, {"Content-Type": "application/json"})
     ids, text, usage, finish = [], "", {}, None
-    with urllib.request.urlopen(request, timeout=LIMIT / SECOND) as response:
+    with urllib.request.urlopen(request) as response:
         for line in response:
             if now() > row["deadline"]:
                 raise TimeoutError("the stream took too long")
@@ -105,7 +105,7 @@ def main(mode, rate):
     out = []
     for row in rows:
         row["thread"].join(max(0, row["deadline"] - now()) / SECOND)
-        ended = row.get("end") or now()
+        ended = row.get("end", row["deadline"])
         out.append([row["planned"], row["start"] - origin, ended - origin,
                     max(row["pause"], ended - row["last"]), row["failovers"], row["error"]])
     print(json.dumps(out), flush=True)

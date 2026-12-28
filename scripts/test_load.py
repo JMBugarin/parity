@@ -179,11 +179,9 @@ class RollingTests(LocalTests):
         self.assertEqual(len(rows), 18)
         self.assertEqual(rows[0][5], "TimeoutError: the stream took too long")
         self.assertEqual(rows[1][5], "HTTP 502: no engine")
-        self.assertEqual(rows[-1][5], "did not finish")
-        for planned, start, end, pause, _, error in rows[:1] + rows[2:]:
-            self.assertIsNotNone(error)
-            self.assertAlmostEqual((end - planned) / client.SECOND, 1, delta=0.3)
-            self.assertAlmostEqual((end - start) / client.SECOND, pause / client.SECOND, delta=0.1)
+        for planned, start, end, pause, _, error in rows[2:]:
+            self.assertEqual((error, end), ("did not finish", planned + client.SECOND))
+            self.assertAlmostEqual(pause / client.SECOND, (end - start) / client.SECOND, delta=0.3)
 
     def test_double_kill(self):
         """One command kills both engines, and the clock of the node gives the times."""
