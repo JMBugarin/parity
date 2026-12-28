@@ -255,7 +255,7 @@ func (g *Gateway) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch {
-	case cr.N != nil && *cr.N != 1:
+	case cr.N != nil && (*cr.N < 1 || *cr.N != 1 && g.cfg.Mode != "passthrough"):
 		g.reject(w, span, http.StatusBadRequest, "parity supports n=1 only")
 		return
 	case cr.Logprobs:
@@ -266,7 +266,11 @@ func (g *Gateway) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if g.cfg.Mode == "passthrough" {
-		g.passthrough(ctx, w, r, body, span)
+		n := 1
+		if cr.N != nil {
+			n = *cr.N
+		}
+		g.passthrough(ctx, w, r, body, span, n)
 		return
 	}
 

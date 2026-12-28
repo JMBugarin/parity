@@ -300,3 +300,66 @@ func TestExtraBody(t *testing.T) {
 		t.Error("still active")
 	}
 }
+func TestExtraPass(t *testing.T) {
+	for _, bad := range []string{`{"choices":[{"finish_reason":"bogus"}]}`, `{"choices":[{"finish_reason":"stop"}]}` + "\n\ndata: " + `{"choices":[{"delta":{"content":"x"}}]}`} {
+		g := serve(t, Config{Mode: "passthrough"}, splice.Config{}, replica{generate: func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", bad)
+		}})
+		x := ask(g)
+		wantCount(t, g, "error", 502)
+		if x.Error == "" || !x.Done || len(x.Malformed) > 0 {
+			t.Errorf("clean %q text %q malformed %v", x.Finish, x.Text, x.Malformed)
+		}
+	}
+}
+func TestExtraChecker(t *testing.T) {
+	for _, f := range []string{"tool_calls", "stop"} {
+		w := httptest.NewRecorder()
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintf(w, "data: {\"choices\":[{\"finish_reason\":%q}]}\n\n", f)
+		if f == "stop" {
+			io.WriteString(w, "data: {\"error\":{\"code\":500}}\n\n")
+		}
+		io.WriteString(w, "data: [DONE]\n\n")
+		x := checker.Read(w.Result(), time.Now())
+		if vs := checker.Check(x, nil, "", true); (f == "stop" && (len(vs) != 1 || vs[0].Kind != "stream_error")) || (f == "tool_calls" && len(vs) > 0) {
+			t.Errorf("%s: %v", f, vs)
+		}
+	}
+}
+func TestExtraNoIDs(t *testing.T) {
+	g := serve(t, Config{}, splice.Config{}, replica{rendered: upTo(1), generate: func(w http.ResponseWriter, r *http.Request) { sendChunk(w, []int{2}, "a", "length") }})
+	w := httptest.NewRecorder()
+	g.ServeHTTP(w, httptest.NewRequest("POST", chatPath, strings.NewReader(`{"stream":true,"stream_options":{"include_usage":true}}`)))
+	x := checker.Read(w.Result(), time.Now())
+	if vs := checker.Check(x, nil, "", true); len(vs) > 0 || x.Usage == nil || x.Text != "a" {
+		t.Fatal(vs)
+	}
+}
+
+func TestChoiceFinishes(t *testing.T) {
+	const first = `{"choices":[{"index":1,"finish_reason":"tool_calls"}]}`
+	const last = `{"choices":[{"index":0,"finish_reason":"stop"}]}`
+	const usage = `{"choices":[],"usage":{"completion_tokens":1}}`
+	for i, events := range [][]string{{first, last, usage}, {first}, {first, first, last}, {first, last, "{"}, {first, last, `{"choices":[{"index":1,"delta":{"content":"x"}}]}`}} {
+		g := serve(t, Config{Mode: "passthrough"}, splice.Config{}, replica{generate: func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			for _, ev := range events {
+				fmt.Fprintf(w, "data: %s\n\n", ev)
+			}
+			fmt.Fprint(w, "data: [DONE]\n\n")
+		}})
+		w := httptest.NewRecorder()
+		g.ServeHTTP(w, httptest.NewRequest("POST", chatPath, strings.NewReader(`{"n":2,"stream":true}`)))
+		body := w.Body.String()
+		if !strings.HasSuffix(body, "data: [DONE]\n\n") || strings.Contains(body, `"error"`) != (i > 0) || i == 0 && !strings.Contains(body, usage) {
+			t.Errorf("%d: %s", i, body)
+		}
+		if i == 0 {
+			wantCount(t, g, "ok", 200)
+		} else {
+			wantCount(t, g, "error", 502)
+		}
+	}
+}

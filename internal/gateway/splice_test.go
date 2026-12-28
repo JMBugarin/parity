@@ -79,7 +79,7 @@ func ask(g *Gateway, headers ...string) *checker.Transcript {
 	}
 	w := httptest.NewRecorder()
 	g.ServeHTTP(w, r)
-	return checker.Read(w.Result(), time.Now())
+	return checker.ReadIDs(w.Result(), time.Now())
 }
 
 func sendChunk(w http.ResponseWriter, ids []int, text, finish string) {

@@ -68,7 +68,7 @@ func post(t *testing.T, c *harness.Cluster, k call) *checker.Transcript {
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
-	return checker.Read(resp, start)
+	return checker.ReadIDs(resp, start)
 }
 
 func expected(c *harness.Cluster, k call) (*checker.Expected, []int) {
