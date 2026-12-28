@@ -77,7 +77,10 @@ func TestJudge(t *testing.T) {
 	if v := judge("abcd�", "abc"); v.missing != "d" || !v.midChar {
 		t.Fatalf("both: %+v", v)
 	}
-	if v := judge("xyz", "abc"); !v.conflict {
+	if v := judge("xyz", "abc"); !v.conflict || v.midChar {
 		t.Fatalf("conflict: %+v", v)
+	}
+	if v := judge("xyz\uFFFD", "abc"); !v.conflict || !v.midChar {
+		t.Fatalf("conflict, mid-char: %+v", v)
 	}
 }

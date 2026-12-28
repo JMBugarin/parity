@@ -79,10 +79,13 @@ func (nopObserver) InterToken(time.Duration)  {}
 func (nopObserver) Violation(string)          {}
 
 type Config struct {
-	// MaxSplices bounds failovers after the first committed token.
+	// MaxSplices bounds failovers after the first committed token. Zero
+	// means none.
 	MaxSplices int
 	// MaxRetries bounds plain retries before the first committed token.
-	MaxRetries        int
+	// Zero means none.
+	MaxRetries int
+	// FirstTokenTimeout bounds an attempt from dispatch to its first token.
 	FirstTokenTimeout time.Duration
 	AbortTimeout      time.Duration
 	// DrainGrace is how long a stream may stay on a draining replica
@@ -92,19 +95,14 @@ type Config struct {
 	// renders placeholder text, for engines without a tokenizer).
 	OutputMode string
 	// VerifySplice checks the committed text against /detokenize on the
-	// new replica at every splice.
+	// new replica at every splice. An attempt whose text cannot be checked
+	// is abandoned.
 	VerifySplice bool
 	// PickWait is how long to wait for any replica to become available.
 	PickWait time.Duration
 }
 
 func (c *Config) defaults() {
-	if c.MaxSplices == 0 {
-		c.MaxSplices = 2
-	}
-	if c.MaxRetries == 0 {
-		c.MaxRetries = 2
-	}
 	if c.FirstTokenTimeout == 0 {
 		c.FirstTokenTimeout = 30 * time.Second
 	}
@@ -209,8 +207,12 @@ type Result struct {
 	Code int
 }
 
-// ErrClientGone means the client disconnected.
-var ErrClientGone = errors.New("client disconnected")
+var (
+	// ErrClientGone means the client disconnected.
+	ErrClientGone = errors.New("client disconnected")
+	// ErrDeadline means the request ran out of time.
+	ErrDeadline = errors.New("request timed out")
+)
 
 type event struct {
 	attempt int
@@ -314,15 +316,14 @@ func (s *session) remaining() int { return s.req.MaxTokens - len(s.committed) }
 
 func (s *session) run() {
 	for {
-		if err := s.ctx.Err(); err != nil {
-			s.fail(ErrClientGone, 499)
-			return
-		}
-		if s.remaining() <= 0 {
-			s.finish("length", nil)
-			return
-		}
 		lease, err := s.pick()
+		if s.ctx.Err() != nil {
+			if err == nil {
+				lease.Release()
+			}
+			s.gone(nil)
+			return
+		}
 		if err != nil {
 			s.fail(err, http.StatusServiceUnavailable)
 			return
@@ -348,12 +349,23 @@ func (s *session) pick() (Lease, error) {
 	defer cancel()
 	l, err := s.e.picker.Pick(ctx, s.failed)
 	if err != nil {
-		if s.ctx.Err() != nil {
-			return nil, ErrClientGone
-		}
 		return nil, fmt.Errorf("no replica available: %w", err)
 	}
 	return l, nil
+}
+
+// gone ends the request because its context did: either the client left or
+// time ran out.
+func (s *session) gone(a *attempt) {
+	end, err, code := "client_cancel", ErrClientGone, 499
+	if errors.Is(s.ctx.Err(), context.DeadlineExceeded) {
+		end, err, code = "deadline", ErrDeadline, http.StatusGatewayTimeout
+	}
+	if a != nil {
+		s.endAttempt(a, end)
+		s.abortAsync(a, end)
+	}
+	s.fail(err, code)
 }
 
 func (s *session) fail(err error, code int) {
@@ -369,11 +381,9 @@ func (s *session) fail(err error, code int) {
 	}
 }
 
-// finish completes the request. Tentative tokens are committed: the engine
-// ended the stream, so whatever text it produced for them is final.
+// finish completes the request.
 func (s *session) finish(reason string, stopReason any) {
 	if reason != "stop-string" {
-		s.commitTentative()
 		if out := s.stop.Flush(); out != "" {
 			s.deliver(out, nil)
 		}
@@ -387,26 +397,6 @@ func (s *session) finish(reason string, stopReason any) {
 	if mut == MutUsageLastAttempt && len(s.attempts) > 0 {
 		s.res.CompletionTokens = s.attempts[len(s.attempts)-1].tokens
 	}
-}
-
-func (s *session) commitTentative() {
-	if len(s.tentative) == 0 {
-		return
-	}
-	ids := s.tentative
-	s.tentative = nil
-	s.committed = append(s.committed, ids...)
-	if a := s.current(); a != nil {
-		a.tokens += len(ids)
-	}
-	s.deliver("", ids)
-}
-
-func (s *session) current() *attempt {
-	if len(s.attempts) == 0 {
-		return nil
-	}
-	return s.attempts[len(s.attempts)-1]
 }
 
 // start dispatches the next attempt.
@@ -477,8 +467,21 @@ func (s *session) start(lease Lease) (*attempt, error) {
 	hdr.Set("X-Parity-Attempt", strconv.Itoa(n))
 	injectTrace(spanCtx, hdr)
 
+	watchdog := time.AfterFunc(s.e.cfg.FirstTokenTimeout, func() {
+		a.stalled.Store(true)
+		a.cancel()
+	})
 	stream, err := s.e.up.Generate(actx, lease.URL(), body, hdr)
 	if err != nil {
+		watchdog.Stop()
+		if s.ctx.Err() != nil {
+			s.gone(a)
+			return nil, err
+		}
+		if a.stalled.Load() {
+			s.failover(a, "stall", errStall)
+			return nil, errStall
+		}
 		var ue *upstream.Error
 		if !errors.As(err, &ue) {
 			ue = &upstream.Error{Kind: upstream.KindConnect, Err: err}
@@ -487,49 +490,41 @@ func (s *session) start(lease Lease) (*attempt, error) {
 		if ue.Kind == upstream.KindStatus {
 			reason = "5xx"
 		}
-		s.endAttempt(a, reason)
-		if s.ctx.Err() != nil {
-			s.fail(ErrClientGone, 499)
-			return nil, err
-		}
 		if !ue.Retryable() {
+			s.endAttempt(a, reason)
 			s.fail(ue, ue.Status)
 			return nil, err
 		}
-		lease.Fail(reason)
-		s.recordFailure(a, reason, ue)
+		s.failover(a, reason, ue)
 		return nil, err
 	}
 	s.e.inflight.Add(1)
-	go s.read(a, stream)
+	go s.read(a, stream, watchdog)
 	return a, nil
 }
 
-// read pumps one attempt's chunks into the session. The watchdog cancels
-// the stream when no event arrives in time; it does not run while the
-// session is busy, so a slow client cannot cause a false stall.
-func (s *session) read(a *attempt, st *upstream.Stream) {
+// read pumps one attempt's chunks into the session. The watchdog cancels the
+// stream when the first token or a later event does not arrive in time. After
+// the first token it does not run while the session is busy, so a slow client
+// cannot cause a false stall.
+func (s *session) read(a *attempt, st *upstream.Stream, watchdog *time.Timer) {
 	defer s.e.inflight.Add(-1)
 	defer st.Close()
+	defer watchdog.Stop()
 	first := true
-	timer := time.AfterFunc(time.Hour, func() {
-		a.stalled.Store(true)
-		a.cancel()
-	})
-	defer timer.Stop()
 	for {
-		d := a.lease.StallTimeout()
-		if first {
-			d = s.e.cfg.FirstTokenTimeout
+		if !first {
+			watchdog.Reset(a.lease.StallTimeout())
 		}
-		timer.Reset(d)
 		ch, err := st.Next()
-		fired := !timer.Stop()
-		if err != nil && fired && a.stalled.Load() {
-			err = errStall
-		}
 		if ch != nil && len(ch.Choices) > 0 && len(ch.Choices[0].TokenIDs) > 0 {
 			first = false
+		}
+		if !first || err != nil {
+			watchdog.Stop()
+		}
+		if err != nil && a.stalled.Load() {
+			err = errStall
 		}
 		ev := event{attempt: a.n, chunk: ch, err: err, at: time.Now()}
 		if mut == MutNoFence {
@@ -543,7 +538,7 @@ func (s *session) read(a *attempt, st *upstream.Stream) {
 			case s.events <- ev:
 			case <-a.abandoned:
 				if err == nil {
-					timer.Reset(s.e.cfg.AbortTimeout)
+					watchdog.Reset(s.e.cfg.AbortTimeout)
 					st.Drain()
 				}
 				return
@@ -558,7 +553,7 @@ func (s *session) read(a *attempt, st *upstream.Stream) {
 	}
 }
 
-var errStall = errors.New("stall: no chunk within the stall timeout")
+var errStall = errors.New("stall: no token in time")
 
 // consume handles one attempt until the request finishes or the attempt
 // fails. It returns true when the request is complete.
@@ -568,15 +563,16 @@ func (s *session) consume(a *attempt) bool {
 	for {
 		select {
 		case <-s.ctx.Done():
-			s.endAttempt(a, "client_cancel")
-			s.abortAsync(a, "client_cancel")
-			s.fail(ErrClientGone, 499)
+			s.gone(a)
 			return true
 		case <-draining:
 			draining = nil
 			drainTimer = time.After(s.e.cfg.DrainGrace)
 		case <-drainTimer:
-			return s.failover(a, "drain", nil)
+			if s.canMove() {
+				return s.failover(a, "drain", errors.New("replica is draining"))
+			}
+			drainTimer = time.After(s.e.cfg.DrainGrace)
 		case ev := <-s.events:
 			if ev.attempt != a.n && mut != MutNoFence {
 				s.e.obs.Fenced()
@@ -594,6 +590,26 @@ func (s *session) consume(a *attempt) bool {
 			}
 		}
 	}
+}
+
+// canMove reports whether a stream on a draining replica has budget left and
+// somewhere to go. If not it stays, because the replica may still finish it.
+func (s *session) canMove() bool {
+	used, limit := s.splices, s.e.cfg.MaxSplices
+	if len(s.committed) == 0 {
+		used, limit = s.retries, s.e.cfg.MaxRetries
+	}
+	if used >= limit || s.remaining() <= 0 {
+		return false
+	}
+	ctx, cancel := context.WithCancel(s.ctx)
+	cancel()
+	l, err := s.e.picker.Pick(ctx, s.failed)
+	if err != nil {
+		return false
+	}
+	l.Release()
+	return true
 }
 
 func reasonOf(err error) string {
@@ -639,32 +655,38 @@ func (s *session) handle(a *attempt, ev event) (done, next bool) {
 		}
 		a.lastAt = ev.at
 	}
+	if n := len(s.tentative) + len(ids); n > s.remaining() {
+		return s.failover(a, "overrun", fmt.Errorf("replica sent %d tokens with %d left", n, s.remaining())), true
+	}
 	text := ""
 	if s.e.cfg.OutputMode == "tokens" {
 		text = placeholder(ids)
 	} else if c.Text != nil {
 		text = *c.Text
 	}
-	if a.verify != nil && !a.verifyDone && (len(ids) > 0 || text != "") {
-		v := <-a.verify
-		a.verifyDone = true
-		s.applyVerdict(a, v)
-		if s.res.FinishReason != "" {
-			s.endAttempt(a, "stop_string")
-			s.abortAsync(a, "stop_string")
-			return true, true
-		}
-	}
-	if a.midChar && text != "" {
-		text = s.repairMidChar(a, ids, text)
-	}
 	finish := ""
 	if c.FinishReason != nil {
 		finish = *c.FinishReason
 	}
-	if s.accept(a, ids, text, finish != "") {
-		s.endAttempt(a, "stop_string")
-		s.abortAsync(a, "stop_string")
+	final := finish == "stop" || finish == "length"
+	if a.verify != nil && !a.verifyDone && (len(ids) > 0 || text != "" || final) {
+		v := <-a.verify
+		a.verifyDone = true
+		if err := s.applyVerdict(a, v); err != nil {
+			return s.failover(a, "verify", err), true
+		}
+		if s.over(a) {
+			return true, true
+		}
+	}
+	if a.midChar && text != "" {
+		var err error
+		if text, err = s.repairMidChar(a, ids, text); err != nil {
+			return s.failover(a, "verify", err), true
+		}
+	}
+	s.accept(a, ids, text, final)
+	if s.over(a) {
 		return true, true
 	}
 	switch finish {
@@ -685,33 +707,45 @@ func (s *session) handle(a *attempt, ev event) (done, next bool) {
 	}
 }
 
-// accept applies the commit rule and returns true if a stop string ended
-// the request. vLLM releases text only at token boundaries where the decoded
-// string is complete, so a token whose chunk carries text is fully reflected
-// in the text sent. A token whose chunk has no text may be the first part
-// of a character, so it stays tentative and is not part of a resume prompt.
-func (s *session) accept(a *attempt, ids []int, text string, final bool) bool {
+// over ends the attempt if the output just sent completed a stop string or
+// could not be sent.
+func (s *session) over(a *attempt) bool {
+	end := "stop_string"
+	if s.res.Err != nil {
+		end = "client_cancel"
+	} else if s.res.FinishReason == "" {
+		return false
+	}
+	s.endAttempt(a, end)
+	s.abortAsync(a, end)
+	return true
+}
+
+// accept applies the commit rule. vLLM releases text only at token boundaries
+// where the decoded string is complete, so a token whose chunk carries text is
+// fully reflected in the text sent. A token whose chunk has no text may be the
+// first part of a character, so it stays tentative and is not part of a resume
+// prompt. Only a stream that ended normally (final) makes it count.
+func (s *session) accept(a *attempt, ids []int, text string, final bool) {
 	s.tentative = append(s.tentative, ids...)
 	if text == "" && !final && mut != MutNaiveText && s.e.cfg.OutputMode == "text" {
-		return false
+		return
 	}
 	newIDs := s.tentative
 	s.tentative = nil
 	s.committed = append(s.committed, newIDs...)
 	a.tokens += len(newIDs)
-	return s.emit(text, newIDs)
+	s.emit(text, newIDs)
 }
 
 // emit runs text through the stop matcher and on to the client.
-func (s *session) emit(text string, ids []int) bool {
+func (s *session) emit(text string, ids []int) {
 	s.text.WriteString(text)
 	out, matched, stop := s.stop.Feed(text)
 	s.deliver(out, ids)
 	if matched {
 		s.finish("stop-string", stop)
-		return true
 	}
-	return false
 }
 
 func (s *session) deliver(text string, ids []int) {
@@ -756,27 +790,23 @@ func (s *session) endAttempt(a *attempt, end string) {
 // It returns true when the request is over.
 func (s *session) failover(a *attempt, reason string, cause error) bool {
 	if s.ctx.Err() != nil {
-		s.endAttempt(a, "client_cancel")
-		s.abortAsync(a, "client_cancel")
-		s.fail(ErrClientGone, 499)
-		return true
-	}
-	if s.res.Err != nil {
-		s.endAttempt(a, reason)
+		s.gone(a)
 		return true
 	}
 	s.endAttempt(a, reason)
 	switch reason {
 	case "stall", "drain":
 		s.abortSync(a, reason)
-	case "reset", "eof":
+	case "reset", "eof", "overrun", "verify":
 		s.abortAsync(a, reason)
 	}
 	if reason != "drain" {
 		a.lease.Fail(reason)
 	}
-	if s.remaining() <= 0 && len(s.tentative) == 0 {
-		s.finish("length", nil)
+	if s.remaining() <= 0 {
+		// Every token is out, but whether the last one was a stop token
+		// or the limit is unknown, so there is no honest finish reason.
+		s.fail(fmt.Errorf("stream failed at the token limit: %w", cause), http.StatusBadGateway)
 		return true
 	}
 	return !s.recordFailure(a, reason, cause)
@@ -838,9 +868,7 @@ func (s *session) abortAsync(a *attempt, why string) {
 // detokenization of the committed tokens. It finds text an old replica held
 // back and never sent, and resume prompts that end inside a character.
 func (s *session) verifyText(a *attempt, committed []int, sent string) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(s.ctx), s.e.cfg.AbortTimeout*4)
-	defer cancel()
-	d, err := s.decodeOutput(ctx, a.lease, committed)
+	d, err := s.decodeOutput(a.ctx, a.lease, committed)
 	if err != nil {
 		a.verify <- verdict{err: err}
 		return
@@ -857,16 +885,23 @@ func judge(decoded, sent string) verdict {
 		trimmed := strings.TrimRight(rest, "\uFFFD")
 		return verdict{missing: trimmed, midChar: len(trimmed) != len(rest)}
 	}
-	return verdict{conflict: true}
+	return verdict{conflict: true, midChar: strings.HasSuffix(decoded, "\uFFFD")}
 }
 
-func (s *session) applyVerdict(a *attempt, v verdict) {
+// applyVerdict sends text the old replica held back. It returns an error if
+// the new replica's text cannot be trusted: a resume prompt that ends inside a
+// character makes vLLM send the whole prompt as its first text.
+func (s *session) applyVerdict(a *attempt, v verdict) error {
 	switch {
 	case v.err != nil:
 		s.e.obs.Reconciled("verify_error")
+		return fmt.Errorf("could not check the resume point: %w", v.err)
 	case v.conflict:
 		s.e.obs.Reconciled("conflict")
 		s.e.obs.Violation("text_conflict")
+		if v.midChar {
+			return errors.New("resume point is inside a character and its text does not match")
+		}
 	default:
 		if v.missing != "" {
 			s.e.obs.Reconciled("missing_suffix")
@@ -879,32 +914,32 @@ func (s *session) applyVerdict(a *attempt, v verdict) {
 			a.midChar = true
 		}
 	}
+	return nil
 }
 
-// repairMidChar replaces the first text chunk after a resume that began
-// inside a character. vLLM's detokenizer emits the whole prompt there; the
-// text the client should see is the exact decode of the committed tokens.
-func (s *session) repairMidChar(a *attempt, ids []int, engineText string) string {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(s.ctx), s.e.cfg.AbortTimeout*4)
-	defer cancel()
+// repairMidChar gives the text that replaces the first text chunk after a
+// resume that began inside a character. vLLM's detokenizer sends the whole
+// prompt there and is normal again after it. The new text is the decode of the
+// committed tokens, as far as the engine has released it.
+func (s *session) repairMidChar(a *attempt, ids []int, text string) (string, error) {
+	a.midChar = false
 	all := append(append(append([]int(nil), s.committed...), s.tentative...), ids...)
-	d, err := s.decodeOutput(ctx, a.lease, all)
+	d, err := s.decodeOutput(a.ctx, a.lease, all)
 	if err != nil {
 		s.e.obs.Reconciled("verify_error")
-		a.midChar = false
-		return engineText
+		return "", fmt.Errorf("could not repair the resume point: %w", err)
 	}
-	clean := strings.TrimRight(d, "\uFFFD")
 	sent := s.text.String()
-	if !strings.HasPrefix(clean, sent) {
-		s.e.obs.Violation("text_conflict")
-		a.midChar = false
-		return engineText
+	if fresh, ok := strings.CutPrefix(d, sent); ok {
+		for end := len(fresh); end >= 0; end-- {
+			before, ok := strings.CutSuffix(text, fresh[:end])
+			if ok && (strings.HasSuffix(sent, before) || strings.HasSuffix(before, sent)) {
+				return fresh[:end], nil
+			}
+		}
 	}
-	if len(clean) == len(d) {
-		a.midChar = false
-	}
-	return clean[len(sent):]
+	s.e.obs.Violation("text_conflict")
+	return "", errors.New("could not repair the resume point: its text does not match")
 }
 
 // decodeOutput detokenizes output tokens in the context of the prompt's
