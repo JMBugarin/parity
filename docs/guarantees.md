@@ -5,7 +5,7 @@ What Parity promises a client, under which conditions, and what it does not prom
 | Property | Promise | Conditions | Evidence |
 |---|---|---|---|
 | Continuity | One SSE stream per request, with no lost, duplicated or reordered tokens. The text sent equals the detokenized token IDs sent. | `n = 1`, at most 2 failovers (`--max-splices`), within the request deadline | E1 |
-| Identity | The resumed stream is byte-identical to the uninterrupted one. | Greedy decoding, no frequency or presence penalties, the same image, flags and attention backend on every replica, batch invariance on. Measured (E3), not assumed. | E3 |
+| Identity | The resumed stream is byte-identical to the uninterrupted one. | Greedy decoding, no frequency or presence penalties, the same image, flags and attention backend on every replica, batch invariance on. Measured, not assumed. | [M1](evidence/M1/VERIFICATION.md) on a CPU, one request at a time. E3 for GPUs. |
 | Sampled decoding | Continuity only. The continuation is a valid sample, not the same one, because a seeded RNG restarts at the splice. | `temperature > 0` | E1 |
 | Stop strings | Enforced at the gateway, so a stop string that straddles a splice still stops the stream. | Always. Engines get `stop_token_ids` only. | E1 |
 | Endings | A `finish_reason` is sent only when an engine or a stop string ended the answer. Any other end is an HTTP error, or an error event if output has started. | Always | E1 |
@@ -19,7 +19,7 @@ What Parity promises a client, under which conditions, and what it does not prom
 - `n > 1`, beam search, logprobs. The gateway rejects these with 400.
 - Parsed tool calls, parsed reasoning, `echo` and `prompt_logprobs`. The gateway returns the model's raw text.
 - Structured outputs (`response_format`, required tools) across a splice. vLLM starts the grammar again for every request, so a failure after the first token ends the stream with an error.
-- Counters that start again on a new replica. Frequency and presence penalties see only the tokens after the splice, and a `bad_words` entry that is split by it is not blocked.
+- Counters that start again on a new replica. Frequency and presence penalties see only the tokens after the splice, a `bad_words` entry that is split by it is not blocked, and `repetition_detection` counts from zero, so a repeating answer can run longer.
 - Moving KV cache between replicas. Parity re-prefills; E2 measures what that costs.
 
 ## Definitions
