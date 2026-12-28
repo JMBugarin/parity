@@ -190,6 +190,51 @@ func TestGenerateEndpoint(t *testing.T) {
 	}
 }
 
+// TestChatSendsEveryToken uses the request of deploy/rolling/client.py. vLLM's
+// chat stream has an event for each token, also for one that gives no text.
+func TestChatSendsEveryToken(t *testing.T) {
+	s := New(Config{Seed: 1})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"detsim",
+		"messages":[{"role":"user","content":"Parity E4"}],"temperature":0,"stream":true,"max_tokens":128,
+		"ignore_eos":true,"return_token_ids":true,"stream_options":{"include_usage":true}}`)))
+	prompt := s.Vocab.ChatPrompt([]Message{{Role: "user", Content: "Parity E4"}})
+	want, _ := s.Model.Run(prompt, 128, Sampling{IgnoreEOS: true})
+	var ids []int
+	var text strings.Builder
+	silent, tokens := 0, 0
+	for line := range strings.Lines(w.Body.String()) {
+		var ch struct {
+			Choices []struct {
+				Delta    struct{ Content string }
+				TokenIDs []int `json:"token_ids"`
+			}
+			Usage struct {
+				Tokens int `json:"completion_tokens"`
+			}
+		}
+		if data, ok := strings.CutPrefix(line, "data: {"); !ok {
+			continue
+		} else if err := json.Unmarshal([]byte("{"+data), &ch); err != nil {
+			t.Fatal(err)
+		}
+		tokens += ch.Usage.Tokens
+		for _, c := range ch.Choices {
+			ids = append(ids, c.TokenIDs...)
+			text.WriteString(c.Delta.Content)
+			if len(c.TokenIDs) > 0 && c.Delta.Content == "" {
+				silent++
+			}
+		}
+	}
+	if !equal(ids, want) || tokens != 128 || text.String() != s.Vocab.Decode(want, true) {
+		t.Fatalf("%d of %d token IDs, %d in the usage, text %q", len(ids), len(want), tokens, text.String())
+	}
+	if silent == 0 {
+		t.Fatal("no token without text, so the test shows nothing")
+	}
+}
+
 func TestParsePlan(t *testing.T) {
 	p, err := ParsePlan("1:die@137;2:stall@20/300ms,drip/2ms;*:chunk=3,holdback")
 	if err != nil {

@@ -163,14 +163,8 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		}
 		delta := text[sentText:release]
 		sentText = release
-		if req.Stream && (delta != "" || fin != nil) {
-			d := map[string]any{}
-			if delta != "" {
-				d["content"] = delta
-			}
-			if !writeChunk(d, []int{tok}, nil, nil) {
-				return
-			}
+		if req.Stream && !writeChunk(map[string]any{"content": delta}, []int{tok}, nil, nil) {
+			return
 		}
 		if fin != nil {
 			break
