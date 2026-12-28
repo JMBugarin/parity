@@ -1,8 +1,11 @@
 package checker
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -129,5 +132,21 @@ func TestStopCut(t *testing.T) {
 	}
 	if i, _, _ := StopCut(pieces, []string{"nope"}, false); i != -1 {
 		t.Fatal("false match")
+	}
+}
+
+// TestRollingAnswer calculates the answer that the client of E4 expects.
+func TestRollingAnswer(t *testing.T) {
+	m := detsim.New(detsim.Config{Seed: 1})
+	prompt := m.Vocab.ChatPrompt([]detsim.Message{{Role: "user", Content: "Parity E4"}})
+	e := DetsimExpected(m.Model, prompt, 128, detsim.Sampling{IgnoreEOS: true}, nil, false)
+	ids := strings.Join(strings.Fields(fmt.Sprint(e.IDs)), ", ")
+	answer := fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%d %s %s", e.PromptTokens, ids, e.Text))))
+	client, err := os.ReadFile("../../deploy/rolling/client.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(e.IDs) != 128 || !strings.Contains(string(client), `ANSWER = "`+answer+`"`) {
+		t.Errorf("client.py does not have the answer with %d prompt and %d answer tokens: %s", e.PromptTokens, len(e.IDs), answer)
 	}
 }

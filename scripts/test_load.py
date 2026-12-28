@@ -1,6 +1,7 @@
 """Offline checks for E2 and E4, with detsim and the real gateway."""
 
 import contextlib
+import hashlib
 import io
 import json
 import shutil
@@ -22,37 +23,47 @@ sys.path.insert(0, str(ROOT / "deploy/rolling"))
 import client  # noqa: E402
 
 
-class ResumeGapTests(unittest.TestCase):
-    def setUp(self):
+class LocalTests(unittest.TestCase):
+    def start(self, engine, *gateways):
+        """Start two engines, and a gateway for each list of flags. Return their URLs."""
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
         subprocess.run(["go", "build", "-o", tmp.name + "/", "./cmd/detsim", "./cmd/parity-gateway"],
                        cwd=ROOT, check=True)
-        sockets = [socket.create_server(("127.0.0.1", 0)) for _ in range(3)]
-        gateway, a, b = (f"127.0.0.1:{s.getsockname()[1]}" for s in sockets)
+        sockets = [socket.create_server(("127.0.0.1", 0)) for _ in range(2 + len(gateways))]
+        a, b, *rest = (f"127.0.0.1:{s.getsockname()[1]}" for s in sockets)
         for s in sockets:
             s.close()
         for command in (
-            *(["detsim", "--addr=" + addr, "--model=parity", "--prefix-cache-blocks=2048",
-               "--prefill-per-token=50us", "--itl=5ms"] for addr in (a, b)),
-            ["parity-gateway", "--addr=" + gateway, f"--replicas=a=http://{a},b=http://{b}",
-             "--output-mode=tokens", "--fault-injection", "--shutdown-delay=0s"],
+            *(["detsim", "--addr=" + addr, *engine] for addr in (a, b)),
+            *(["parity-gateway", "--addr=" + addr, f"--replicas=a=http://{a},b=http://{b}",
+               "--shutdown-delay=0s", *flags] for addr, flags in zip(rest, gateways)),
         ):
             process = subprocess.Popen([self.tmp / command[0], *command[1:]], stderr=subprocess.DEVNULL)
             self.addCleanup(process.wait)
             self.addCleanup(process.terminate)
-        for p in (patch.object(e2, "GATEWAY", "http://" + gateway),
-                  patch.object(e2, "ENGINES", {"a": "http://" + a, "b": "http://" + b}),
+        urls = ["http://" + addr for addr in (a, b, *rest)]
+        for url in urls[2:]:
+            for _ in range(100):
+                with contextlib.suppress(OSError), urllib.request.urlopen(url + "/metrics") as r:
+                    if r.read().count(b"} 1\n") >= 2:
+                        break
+                time.sleep(0.1)
+            else:
+                self.fail("the gateway did not find both engines")
+        return urls
+
+
+class ResumeGapTests(LocalTests):
+    def setUp(self):
+        a, b, gateway = self.start(
+            ["--model=parity", "--prefix-cache-blocks=2048", "--prefill-per-token=50us", "--itl=5ms"],
+            ["--output-mode=tokens", "--fault-injection"])
+        for p in (patch.object(e2, "GATEWAY", gateway), patch.object(e2, "ENGINES", {"a": a, "b": b}),
                   patch.object(e2, "SIZES", (256, 1024)), patch.object(e2, "REPETITIONS", 2)):
             p.start()
             self.addCleanup(p.stop)
-        for _ in range(100):
-            with contextlib.suppress(OSError), urllib.request.urlopen(e2.GATEWAY + "/metrics") as r:
-                if r.read().count(b"} 1\n") >= 2:
-                    return
-            time.sleep(0.1)
-        self.fail("the gateway did not find both engines")
 
     def test_measure(self):
         path = self.tmp / "detsim.jsonl"
@@ -77,37 +88,50 @@ class ResumeGapTests(unittest.TestCase):
             e2.report(self.tmp)
 
 
-class RollingTests(unittest.TestCase):
-    def stream(self, *events, done=True):
+class RollingTests(LocalTests):
+    def stream(self, mode, *events, done=True):
         body = "".join(f"data: {json.dumps(e)}\n\n" for e in events) + "data: [DONE]\n\n" * done
         with patch.object(client.urllib.request, "urlopen", return_value=io.BytesIO(body.encode())):
-            return client.stream()
+            return client.stream(mode)
 
     def test_stream(self):
         def chunk(ids=None, text="", finish=None):
             return {"choices": [{"delta": {"content": text}, "token_ids": ids, "finish_reason": finish}]}
 
-        def usage(n=128, **parity):
-            return {"choices": [], "usage": {"completion_tokens": n, **parity}}
-
         tokens, end = [chunk([i], "x") for i in range(128)], chunk(finish="length")
-        resumed = usage(parity={"failovers": 1})
-        answer, failovers, _ = self.stream(*tokens, end, resumed)
-        self.assertEqual((answer, failovers), ((list(range(128)), "x" * 128), 1))
-        self.assertEqual(self.stream(*tokens[1:], end, usage())[1], 0)
-        for name, events in {
-            "no usage": [*tokens, end],
-            "no finish": [*tokens, resumed],
-            "another finish": [*tokens, chunk(finish="stop"), resumed],
-            "lost token": [*tokens[1:], end, resumed],
-            "wrong count": [*tokens, end, usage(127)],
-            "error": [*tokens, end, resumed, {"error": {"message": "gave up"}}],
-            "error without a message": [*tokens, end, resumed, {"error": {}}],
-        }.items():
-            with self.subTest(name), self.assertRaises((ValueError, AttributeError)):
-                self.stream(*events)
-        with self.assertRaisesRegex(ValueError, "terminator"):
-            self.stream(*tokens, end, resumed, done=False)
+        answer = hashlib.sha256(f"27 {list(range(128))} {'x' * 128}".encode()).hexdigest()
+        for mode, extra, failovers in (("splice", {"parity": {"failovers": 1}}, 1), ("passthrough", {}, 0)):
+            def usage(prompt=27, completion=128, total=155, **extra):
+                return {"choices": [], "usage": {"prompt_tokens": prompt, "completion_tokens": completion,
+                                                 "total_tokens": total, **extra}}
+
+            good, other = usage(**extra), usage(**{} if extra else {"parity": {"failovers": 0}})
+            with patch.object(client, "ANSWER", answer):
+                self.assertEqual(self.stream(mode, *tokens, end, good)[0], failovers)
+                for name, events in {
+                    "no usage": [*tokens, end],
+                    "no finish": [*tokens, good],
+                    "another finish": [*tokens, chunk(finish="stop"), good],
+                    "lost token": [*tokens[1:], end, good],
+                    "another token": [chunk([5], "x"), *tokens[1:], end, good],
+                    "another text": [chunk([0], "y"), *tokens[1:], end, good],
+                    "wrong count": [*tokens, end, usage(completion=127, total=154, **extra)],
+                    "wrong prompt": [*tokens, end, usage(prompt=26, total=154, **extra)],
+                    "wrong total": [*tokens, end, usage(total=0, **extra)],
+                    "metadata of the other mode": [*tokens, end, other],
+                    "error": [*tokens, end, good, {"error": {"message": "gave up"}}],
+                    "error without a message": [*tokens, end, good, {"error": {}}],
+                }.items():
+                    with self.subTest(name, mode=mode), self.assertRaises((ValueError, KeyError)):
+                        self.stream(mode, *events)
+                with self.assertRaisesRegex(ValueError, "terminator"):
+                    self.stream(mode, *tokens, end, good, done=False)
+
+    def test_both_modes_give_the_answer_of_the_model(self):
+        *_, splice, passthrough = self.start([], ["--mode=splice"], ["--mode=passthrough"])
+        for mode, url in (("splice", splice), ("passthrough", passthrough)):
+            with self.subTest(mode), patch.object(client, "URL", url + "/v1/chat/completions"):
+                self.assertEqual(client.stream(mode)[0], 0)
 
     def test_report(self):
         rows = [dict(action=action, deployment=app, mode=mode, engine_pre_stop_s=pre_stop,

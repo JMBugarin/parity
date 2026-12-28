@@ -1,5 +1,6 @@
-"""Constant-rate client. The operator ends the load with a line on stdin."""
+"""Constant-rate client. usage: client.py MODE. The operator ends the load with a line on stdin."""
 import concurrent.futures
+import hashlib
 import json
 import sys
 import threading
@@ -11,12 +12,14 @@ RATE = 16
 BODY = json.dumps(dict(model="detsim", messages=[dict(role="user", content="Parity E4")],
                        temperature=0, stream=True, max_tokens=128, ignore_eos=True,
                        return_token_ids=True, stream_options={"include_usage": True})).encode()
+# SHA-256 of what the model answers. TestRollingAnswer in internal/checker calculates it.
+ANSWER = "f6f004d39e902cf40907439f9e82b8c1afe7872312c4c5ebec3c34222e0cc41b"
 
 
-def stream():
-    """Return the answer, the number of failovers and the longest pause in ms."""
+def stream(mode):
+    """Compare one answer with the model. Return the failovers and the longest pause in ms."""
     request = urllib.request.Request(URL, BODY, {"Content-Type": "application/json"})
-    ids, text, usage, finish, pause, last = [], "", None, None, 0, None
+    ids, text, usage, finish, pause, last = [], "", {}, None, 0, None
     with urllib.request.urlopen(request, timeout=12) as response:
         for line in response:
             now = time.monotonic()
@@ -36,17 +39,17 @@ def stream():
                     pause, last = max(pause, now - (last or now)), now
         else:
             raise ValueError("missing terminator")
-    # A plain engine sends no ID for a token without text. Only Parity sends all of them.
-    parity = usage.get("parity")
-    if finish != "length" or usage["completion_tokens"] != 128 or parity and len(ids) != 128:
-        raise ValueError("incomplete response")
-    return (ids, text), parity["failovers"] if parity else 0, pause * 1000
+    prompt, completion, total = (usage[k + "_tokens"] for k in ("prompt", "completion", "total"))
+    if finish != "length" or not len(ids) == completion == 128 or total != prompt + completion:
+        raise ValueError(f"finish {finish}, {len(ids)} token IDs, usage {usage}")
+    if hashlib.sha256(f"{prompt} {ids} {text}".encode()).hexdigest() != ANSWER:
+        raise ValueError("not the answer of the model")
+    if ("parity" in usage) != (mode == "splice"):
+        raise ValueError(f"usage {usage} in mode {mode}")
+    return usage["parity"]["failovers"] if mode == "splice" else 0, pause * 1000
 
 
-def run():
-    reference, failovers, _ = stream()
-    if failovers:
-        raise ValueError("baseline failed over")
+def run(mode):
     done = threading.Event()
 
     def signal():
@@ -68,14 +71,12 @@ def run():
                 raise TimeoutError("no signal from the operator")
             if len(futures) == 5 * RATE:
                 print("ready", now - start, flush=True)
-            futures.append((now - start, pool.submit(stream)))
+            futures.append((now - start, pool.submit(stream, mode)))
             time.sleep(max(0, start + len(futures) / RATE - time.monotonic()))
     errors, resumed, longest = [], 0, 0
     for at, future in futures:
         try:
-            answer, failovers, pause = future.result()
-            if answer != reference:
-                raise ValueError("answer differs")
+            failovers, pause = future.result()
             resumed += failovers > 0
             longest = max(longest, pause)
         except Exception as exc:
@@ -87,4 +88,4 @@ def run():
 
 
 if __name__ == "__main__":
-    run()
+    run(sys.argv[1])

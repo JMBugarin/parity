@@ -90,9 +90,9 @@ def double_kill(app):
     return kill(app, pause=0)
 
 
-def under_load(action, app):
+def under_load(action, app, mode):
     command = ["kubectl", "--context", CONTEXT, "-n", "default", "exec", "-i", "parity-client",
-               "--", "python", "/client/client.py"]
+               "--", "python", "/client/client.py", mode]
     with subprocess.Popen(command, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as client:
         word, elapsed = (client.stdout.readline().split() or [None, 0])[:2]
         if word != "ready":
@@ -138,7 +138,7 @@ def main():
             if "kill" in action:
                 list(restart(app))  # A pod that crashes twice restarts late.
             row = dict(action=action, deployment=app, mode=mode, engine_pre_stop_s=pre_stop,
-                       repeat=repeat, **under_load(globals()[action], app))
+                       repeat=repeat, **under_load(globals()[action], app, mode))
             print(json.dumps(row), flush=True)
             print(action, app, mode, pre_stop, repeat, row["completed"], "of", row["attempted"],
                   "resumed", row["resumed"], file=sys.stderr)
