@@ -31,6 +31,6 @@ PARITY_LIVE=http://127.0.0.1:8100 go test -race -tags parity_live -run TestLiveV
 ## What it does not show
 
 - One server plays both replicas. The test covers the splice, not the loss of a pod and not two machines that round differently.
-- The gateway sends one request at a time. On a GPU, the other requests in a batch can change the last bits of a logit. [E3](../../e3.md) is for that and has no measurement yet.
+- The gateway sends one request at a time. On a GPU, the other requests in a batch can change the last bits of a logit. [E3](../../e3.md) measures that.
 - `repetition_detection` is left out. vLLM counts only the tokens of its own request, so a cut answer that repeats itself can run longer.
 - With `stream_interval` above 1, vLLM's own endpoint ends a stop string on the exact token. The gateway counts the whole event that completes it, so `token_ids` and `completion_tokens` can have a few tokens more. The text is the same (`TestStopMatcherAgreesWithVLLM`).

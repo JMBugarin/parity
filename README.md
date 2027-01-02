@@ -8,8 +8,11 @@ Run the [continuity tests and local Kubernetes demo](docs/e1.md). See [docs/guar
 
 ## Measured results
 
-Nothing here has run on a GPU yet. [E3](docs/e3.md), the comparison on a GPU, has no
-measurement.
+On an [NVIDIA A10 with vLLM v0.34.0 and Qwen3-1.7B](docs/e3.md), I killed one of two vLLM
+servers in the middle of 60 answers. All 60 finished with all 320 tokens.
+With vLLM's batch-invariant mode on, 30 of 30 were the same as the uninterrupted answer,
+token for token. With it off, 6 of 30 were. The client waited 70 to 84 ms for the next
+token with the mode on. The mode cut throughput by about two thirds.
 
 [CI](https://github.com/JMBugarin/parity/actions/workflows/ci.yml) interrupts 10,000
 seeded streams from a deterministic engine and compares every answer with the

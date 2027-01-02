@@ -5,7 +5,7 @@ What Parity promises a client, under which conditions, and what it does not prom
 | Property | Promise | Conditions | Evidence |
 |---|---|---|---|
 | Continuity | One SSE stream per request, with no lost, duplicated or reordered tokens. After a verified resume, the text agrees with the visible decode under the rules below. | `n = 1`, at most 2 failovers (`--max-splices`), within the request deadline | E1 |
-| Identity | The resumed stream is byte-identical to the uninterrupted one. | Greedy decoding, no frequency or presence penalties, the same image, flags and attention backend on every replica, batch invariance on. | [M1](evidence/M1/VERIFICATION.md) on a CPU, one request at a time. Not measured on a GPU: [E3](e3.md) has no measurement yet. |
+| Identity | The resumed stream is byte-identical to the uninterrupted one. | Greedy decoding, no frequency or presence penalties, the same image, flags and attention backend on every replica, batch invariance on. | [M1](evidence/M1/VERIFICATION.md) on a CPU, one request at a time. [E3](e3.md) on a GPU: 30 of 30 killed streams and all 1,200 replays were identical with batch invariance on. With it off, most were not. |
 | Sampled decoding | Continuity only. The continuation is a valid sample, not the same one, because a seeded RNG restarts at the splice. | `temperature > 0` | E1 |
 | Stop strings | Enforced at the gateway, so a stop string that straddles a splice still stops the stream. | Always. Engines get `stop_token_ids` only. | E1 |
 | Endings | A `finish_reason` is sent only when an engine or a stop string ended the answer. Any other end is an HTTP error, or an error event if output has started. | Always | E1 |

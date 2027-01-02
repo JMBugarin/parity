@@ -1,6 +1,7 @@
 """Every number in the documents must come from the committed raw data."""
 import json
 import re
+import statistics
 import unittest
 from pathlib import Path
 
@@ -11,7 +12,8 @@ DOCS = Path(__file__).parents[1] / "docs"
 RAW = DOCS / "evidence"
 README = " ".join((DOCS.parent / "README.md").read_text().split())
 RUNS = ("E1/schedules.log", "E1/mutations.log", "E1/interruptions.log", "E1/observe.jsonl",
-        "E2/detsim.jsonl", "E2/sim.jsonl", "E4/kind.jsonl")
+        "E2/detsim.jsonl", "E2/sim.jsonl", "E4/kind.jsonl", "E3/kill.jsonl", "E3/kill-invariant.jsonl",
+        "E3/replay.jsonl", "E3/replay-invariant.jsonl", "E3/replay-invariant-8.jsonl")
 
 
 def flat(name):
@@ -20,6 +22,30 @@ def flat(name):
 
 def rows(name):
     return [json.loads(line) for line in (RAW / name).read_text().splitlines()]
+
+
+def e3_tables():
+    """The rows of both result tables of E3, from the raw data."""
+    table = []
+    for name, mode in (("kill", "off"), ("kill-invariant", "on")):
+        for k in (16, 64, 256):
+            cell = [r for r in rows(f"E3/{name}.jsonl")[1:] if r["k"] == k]
+            different = [r["first_delta"] for r in cell if r["first_delta"] is not None]
+            gaps = [r["client_gap_ms"] for r in cell]
+            first = f"{statistics.median(different):g}" if different else "none"
+            table.append(f"| {mode} | {k} | {len(cell) - len(different)} of {len(cell)} | {first} |"
+                         f" {statistics.median(gaps):.0f} ms ({min(gaps):.0f}–{max(gaps):.0f}) |")
+    for name, mode, level in (("replay", "off", 1), ("replay", "off", 8),
+                              ("replay-invariant", "on", 1), ("replay-invariant-8", "on", 8)):
+        for r in rows(f"E3/{name}.jsonl")[2:]:
+            if r["concurrency"] != level or not r["k"]:
+                continue
+            bound = r["rule_of_three_upper"]
+            first = r["median_first_delta"]
+            table.append(f"| {mode} | {level} | {r['k']} | {r['mismatches']} of {r['n']} |"
+                         f" {'none' if first is None else f'{first:g}'} | {f'{bound:.1%}' if bound else '–'} |"
+                         f" {r['tokens_per_s']:.0f} |")
+    return table
 
 
 @unittest.skipUnless((RAW / RUNS[0]).exists(), "docs/evidence has no raw data of E1 yet")
@@ -76,11 +102,28 @@ class EvidenceTests(unittest.TestCase):
         self.assertIn(f"Warm slopes were {warm} and {llm_warm}", doc)
         self.assertIn(lines[10], README)
 
+    def test_e3(self):
+        doc = (DOCS / "e3.md").read_text()
+        for row in e3_tables():
+            self.assertIn(row + "\n", doc)
+        trials = [r for name in ("kill", "kill-invariant") for r in rows(f"E3/{name}.jsonl")[1:]]
+        self.assertEqual(len(trials), 60)
+        for r in trials:
+            first, second = r["usage"]["parity"]["attempts"]
+            self.assertEqual((r["type"], r["killed"], r["prefix_matches"]), ("interruption", -9, True))
+            self.assertEqual((first["tokens"], second["start_at"], r["usage"]["completion_tokens"]), (r["k"], r["k"], 320))
+            self.assertEqual(r["survivor_cache"]["hits"], 0)
+        for name in ("replay", "replay-invariant", "replay-invariant-8"):
+            for cell in rows(f"E3/{name}.jsonl")[2:]:
+                self.assertEqual((cell["n"], cell["hits"]), (200, 0))
+
     def test_e4(self):
         doc = flat("e4.md")
-        for line in rolling.report(RAW / "E4/kind.jsonl"):
+        for line in rolling.report(RAW / "E4/kind.jsonl", "E3/kill.jsonl", "E3/kill-invariant.jsonl",
+        "E3/replay.jsonl", "E3/replay-invariant.jsonl", "E3/replay-invariant-8.jsonl"):
             self.assertIn(line, doc)
-        cells = rolling.cells(RAW / "E4/kind.jsonl")
+        cells = rolling.cells(RAW / "E4/kind.jsonl", "E3/kill.jsonl", "E3/kill-invariant.jsonl",
+        "E3/replay.jsonl", "E3/replay-invariant.jsonl", "E3/replay-invariant-8.jsonl")
         self.assertEqual(len(cells), len(rolling.RUNS))
         kill, plain = cells["kill", "detsim", "splice", 10], cells["kill", "detsim", "passthrough", 10]
         self.assertEqual(kill["failed"], 0)
@@ -89,7 +132,8 @@ class EvidenceTests(unittest.TestCase):
         self.assertIn(f"lost none of {kill['attempted']:,} streams, and {kill['resumed']} of them continued", README)
         self.assertIn(f"broke {plain['failed']} of {plain['attempted']:,}", README)
         short, control = (cells["restart", "detsim", mode, 2] for mode in ("splice", "passthrough"))
-        data = rows("E4/kind.jsonl")[1:]
+        data = rows("E4/kind.jsonl", "E3/kill.jsonl", "E3/kill-invariant.jsonl",
+        "E3/replay.jsonl", "E3/replay-invariant.jsonl", "E3/replay-invariant-8.jsonl")[1:]
         self.assertEqual(len(data), 27)
         runs = [r for r in data if (r["mode"], r["engine_pre_stop_s"]) == ("splice", 2)]
         late = sum(request[3] > 10**8 for r in runs for request in r["requests"])
