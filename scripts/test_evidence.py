@@ -119,11 +119,9 @@ class EvidenceTests(unittest.TestCase):
 
     def test_e4(self):
         doc = flat("e4.md")
-        for line in rolling.report(RAW / "E4/kind.jsonl", "E3/kill.jsonl", "E3/kill-invariant.jsonl",
-        "E3/replay.jsonl", "E3/replay-invariant.jsonl", "E3/replay-invariant-8.jsonl"):
+        for line in rolling.report(RAW / "E4/kind.jsonl"):
             self.assertIn(line, doc)
-        cells = rolling.cells(RAW / "E4/kind.jsonl", "E3/kill.jsonl", "E3/kill-invariant.jsonl",
-        "E3/replay.jsonl", "E3/replay-invariant.jsonl", "E3/replay-invariant-8.jsonl")
+        cells = rolling.cells(RAW / "E4/kind.jsonl")
         self.assertEqual(len(cells), len(rolling.RUNS))
         kill, plain = cells["kill", "detsim", "splice", 10], cells["kill", "detsim", "passthrough", 10]
         self.assertEqual(kill["failed"], 0)
@@ -132,8 +130,7 @@ class EvidenceTests(unittest.TestCase):
         self.assertIn(f"lost none of {kill['attempted']:,} streams, and {kill['resumed']} of them continued", README)
         self.assertIn(f"broke {plain['failed']} of {plain['attempted']:,}", README)
         short, control = (cells["restart", "detsim", mode, 2] for mode in ("splice", "passthrough"))
-        data = rows("E4/kind.jsonl", "E3/kill.jsonl", "E3/kill-invariant.jsonl",
-        "E3/replay.jsonl", "E3/replay-invariant.jsonl", "E3/replay-invariant-8.jsonl")[1:]
+        data = rows("E4/kind.jsonl")[1:]
         self.assertEqual(len(data), 27)
         runs = [r for r in data if (r["mode"], r["engine_pre_stop_s"]) == ("splice", 2)]
         late = sum(request[3] > 10**8 for r in runs for request in r["requests"])
