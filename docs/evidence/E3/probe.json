@@ -1,0 +1,1 @@
+{"device": "NVIDIA A10", "torch": "2.14.0+cu130", "vllm": "0.34.0", "revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e", "image": "vllm/vllm-openai@sha256:cf5b2fdd087eb4f6d261736967cc5cde974bd22ff4df50365f8fa419b6b4c484", "driver": "620.70.10", "weights": ["model-00002-of-00002.safetensors", "model-00001-of-00002.safetensors"]}
