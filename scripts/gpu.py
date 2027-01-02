@@ -262,7 +262,7 @@ def lookups(port, before):
 
 
 @app.function(image=image, gpu="A10G", cpu=4, memory=16384, timeout=10800, scaledown_window=2)
-def compare(invariant, questions):
+def compare(invariant, questions, levels=(1, 8)):
     n = len(questions)
     with serve(PORTS["a"], invariant):
         yield config(PORTS["a"])
@@ -270,7 +270,7 @@ def compare(invariant, questions):
         if difference(warm, [warm[0] + 1] + warm[1:]) != 0:
             raise ValueError("mutation missed")
         inputs = [render(question) for question in questions]
-        for concurrency in (1, 8):
+        for concurrency in levels:
             refs = []
             with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
                 # "repeat" is a second uninterrupted run. It shows the noise without a resume.
@@ -390,12 +390,14 @@ def interrupt(invariant, boundary, question):
 
 
 @app.local_entrypoint()
-def main(mode: str = "probe", invariant: bool = False, n: int = 1, output: str = ""):
+def main(mode: str = "probe", invariant: bool = False, n: int = 1, output: str = "", concurrency: int = 0):
     if mode == "probe":
         print(json.dumps(probe.remote()))
         return
     if n not in {"compare": (8, 200), "interrupt": (1, 10)}.get(mode, ()):
         raise ValueError("choose compare with n=8 or 200, or interrupt with n=1 or 10")
+    if concurrency not in (0, 1, 8) or concurrency and mode != "compare":
+        raise ValueError("concurrency is for compare: 1 or 8, or 0 for both")
     from evidence import header
 
     questions = Path(__file__).with_name("prompts.txt").read_text().splitlines()[:n]
@@ -409,7 +411,7 @@ def main(mode: str = "probe", invariant: bool = False, n: int = 1, output: str =
         trial = {"invariant": invariant}
         try:
             if mode == "compare":
-                for row in compare.remote_gen(invariant, questions):
+                for row in compare.remote_gen(invariant, questions, (concurrency,) if concurrency else (1, 8)):
                     write(row)
                     print(row["type"], row.get("concurrency"), row.get("k"), row.get("wall_s"))
                 return

@@ -152,6 +152,9 @@ class ComparisonTests(unittest.TestCase):
         for mode, n in (("compare", 1), ("interrupt", 200), ("other", 8)):
             with self.assertRaises(ValueError):
                 gpu.main(mode=mode, n=n)
+        for mode, n, concurrency in (("compare", 8, 2), ("interrupt", 1, 8)):
+            with self.assertRaises(ValueError):
+                gpu.main(mode=mode, n=n, concurrency=concurrency)
 
 
 class EngineTests(unittest.TestCase):
@@ -220,6 +223,11 @@ class EngineTests(unittest.TestCase):
                 self.assertEqual(peak, row["concurrency"])
                 tokens = {"repeat": 2560, "mixed": 1808}.get(row["k"]) or 8 * (320 - row["k"])
                 self.assertAlmostEqual(row["tokens_per_s"] * row["wall_s"], tokens)
+
+    def test_compare_one_level(self):
+        _, *rows = gpu.compare(True, QUESTIONS[:8], (8,))
+        self.assertEqual([(r["concurrency"], r["k"]) for r in rows], [(8, k) for k in (0, "repeat", 16, 64, 256)])
+        self.assertEqual(sum(r.get("mismatches", 0) for r in rows), 0)
 
     def test_a_cached_prefix_stops_main(self):
         for mode, n, function, itl, before in (
