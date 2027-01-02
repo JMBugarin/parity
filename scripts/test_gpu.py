@@ -20,7 +20,7 @@ modal = MagicMock()
 modal.App.return_value.function.return_value = lambda f: f
 modal.App.return_value.local_entrypoint.return_value = lambda f: f
 with patch.dict(sys.modules, modal=modal):
-    import l4
+    import gpu
 
 ROOT = Path(__file__).parents[1]
 QUESTIONS = Path(__file__).with_name("prompts.txt").read_text().splitlines()
@@ -42,7 +42,7 @@ exec detsim --addr="127.0.0.1:$port" --model=parity --prefix-cache-blocks="$cach
 
 def run_main(mode, n, remote):
     """Run main without Modal. Return the error that ended it and the rows after the header."""
-    function, name = (l4.compare, "remote_gen") if mode == "compare" else (l4.interrupt, "remote")
+    function, name = (gpu.compare, "remote_gen") if mode == "compare" else (gpu.interrupt, "remote")
     error = None
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "out.jsonl"
@@ -51,7 +51,7 @@ def run_main(mode, n, remote):
             contextlib.redirect_stdout(io.StringIO()),
         ):
             try:
-                l4.main(mode=mode, n=n, output=str(path))
+                gpu.main(mode=mode, n=n, output=str(path))
             except BaseException as raised:
                 error = raised
         first, *rows = map(json.loads, path.read_text().splitlines())
@@ -66,7 +66,7 @@ class ComparisonTests(unittest.TestCase):
         outputs = [ref[k:] for ref, k in zip(refs, prefixes)]
         outputs[0][0] += 1
         outputs[2][-1] += 1
-        row = l4.summarize(refs, outputs, prefixes)
+        row = gpu.summarize(refs, outputs, prefixes)
         self.assertEqual(row["first_delta"], [0, None, 63])
         self.assertEqual(row["median_first_delta"], 31.5)
         self.assertEqual(row["mismatch_rate"], 2 / 3)
@@ -74,7 +74,7 @@ class ComparisonTests(unittest.TestCase):
 
     def test_zero_cell(self):
         ref = list(range(320))
-        row = l4.summarize([ref] * 200, [ref[64:]] * 200, [64] * 200)
+        row = gpu.summarize([ref] * 200, [ref[64:]] * 200, [64] * 200)
         self.assertEqual(row["rule_of_three_upper"], 0.015)
         self.assertIsNone(row["median_first_delta"])
 
@@ -82,7 +82,7 @@ class ComparisonTests(unittest.TestCase):
         ref = list(range(320))
         for outputs in ([], [ref[17:]], [ref[16:]] * 2):
             with self.assertRaises(ValueError):
-                l4.summarize([ref], outputs, [16])
+                gpu.summarize([ref], outputs, [16])
 
     def test_reject_incomplete_stream(self):
         chunk = b'data: {"choices": [{"token_ids": [1, 2]}]}\n\n'
@@ -96,12 +96,12 @@ class ComparisonTests(unittest.TestCase):
             (b'data: {"error": {}}\n\n' + chunk * 160 + done, "{}"),
         ):
             with (
-                patch.object(l4, "request", return_value=io.BytesIO(body)),
+                patch.object(gpu, "request", return_value=io.BytesIO(body)),
                 self.assertRaisesRegex((RuntimeError, ValueError), error),
             ):
-                l4.generate((rendered, []))
-        with patch.object(l4, "request", return_value=io.BytesIO(chunk * 160 + done)):
-            self.assertEqual(l4.generate((rendered, [])), [1, 2] * 160)
+                gpu.generate((rendered, []))
+        with patch.object(gpu, "request", return_value=io.BytesIO(chunk * 160 + done)):
+            self.assertEqual(gpu.generate((rendered, [])), [1, 2] * 160)
 
     def test_repeat_shows_noise(self):
         """An engine with a perfect resume, but 20% noise when it runs a batch."""
@@ -116,20 +116,20 @@ class ComparisonTests(unittest.TestCase):
             return ids
 
         with (
-            patch.object(l4, "serve"),
-            patch.object(l4, "config", return_value={"type": "setup"}),
-            patch.object(l4, "render", side_effect=range(201)),
-            patch.object(l4, "generate", generate),
-            patch.object(l4, "cache", return_value={"hits": 7, "queries": 7}),
+            patch.object(gpu, "serve"),
+            patch.object(gpu, "config", return_value={"type": "setup"}),
+            patch.object(gpu, "render", side_effect=range(201)),
+            patch.object(gpu, "generate", generate),
+            patch.object(gpu, "cache", return_value={"hits": 7, "queries": 7}),
         ):
-            rows = {(r["concurrency"], r["k"]): r for r in list(l4.compare(False, QUESTIONS))[1:]}
+            rows = {(r["concurrency"], r["k"]): r for r in list(gpu.compare(False, QUESTIONS))[1:]}
         self.assertEqual(rows[1, "repeat"]["mismatches"], 0)
         self.assertAlmostEqual(rows[8, "repeat"]["mismatch_rate"], 0.36, delta=0.12)
 
     def test_prompts(self):
         self.assertEqual(len(QUESTIONS), 200)
         self.assertEqual(len(set(QUESTIONS)), 200)
-        self.assertNotIn(l4.WARMUP, QUESTIONS)
+        self.assertNotIn(gpu.WARMUP, QUESTIONS)
 
     def test_main_goes_on_after_a_rejected_trial(self):
         trials = [{"type": "interruption"}, {"type": "rejected", "error": "missed"}] * 15
@@ -151,7 +151,7 @@ class ComparisonTests(unittest.TestCase):
     def test_reject_unknown_size_before_allocation(self):
         for mode, n in (("compare", 1), ("interrupt", 200), ("other", 8)):
             with self.assertRaises(ValueError):
-                l4.main(mode=mode, n=n)
+                gpu.main(mode=mode, n=n)
 
 
 class EngineTests(unittest.TestCase):
@@ -173,21 +173,21 @@ class EngineTests(unittest.TestCase):
 
     def setUp(self):
         self.log = self.bin / (self.id() + ".log")
-        sockets = [socket.create_server(("127.0.0.1", 0)) for _ in l4.PORTS]
-        ports = {key: s.getsockname()[1] for key, s in zip(l4.PORTS, sockets)}
+        sockets = [socket.create_server(("127.0.0.1", 0)) for _ in gpu.PORTS]
+        ports = {key: s.getsockname()[1] for key, s in zip(gpu.PORTS, sockets)}
         for s in sockets:
             s.close()
         env = {"PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE_LOG": str(self.log)}
         for p in (
             patch.dict(os.environ, env),
-            patch.dict(l4.PORTS, ports),
-            patch.object(l4, "GATEWAY", str(self.bin / "parity-gateway")),
+            patch.dict(gpu.PORTS, ports),
+            patch.object(gpu, "GATEWAY", str(self.bin / "parity-gateway")),
         ):
             p.start()
             self.addCleanup(p.stop)
 
     def test_compare(self):
-        generate, lock = l4.generate, threading.Lock()
+        generate, lock = gpu.generate, threading.Lock()
         for invariant in (True, False):
             jobs, running, peaks = [], 0, {}
 
@@ -203,8 +203,8 @@ class EngineTests(unittest.TestCase):
                     with lock:
                         running -= 1
 
-            with patch.object(l4, "generate", counted):
-                setup, *rows = l4.compare(invariant, QUESTIONS[:8])
+            with patch.object(gpu, "generate", counted):
+                setup, *rows = gpu.compare(invariant, QUESTIONS[:8])
             self.assertEqual(self.log.read_text().split()[-1], f"invariant={int(invariant)}")
             self.assertEqual(setup["driver"], "no GPU, 0")
             cells = [0, "repeat", 16, 64, 256]
@@ -223,8 +223,8 @@ class EngineTests(unittest.TestCase):
 
     def test_a_cached_prefix_stops_main(self):
         for mode, n, function, itl, before in (
-            ("compare", 8, l4.compare, "200us", 2),
-            ("interrupt", 10, l4.interrupt, "2ms", 0),
+            ("compare", 8, gpu.compare, "200us", 2),
+            ("interrupt", 10, gpu.interrupt, "2ms", 0),
         ):
             with self.subTest(mode), patch.dict(os.environ, FAKE_ITL=itl, FAKE_CACHE="2048"):
                 error, rows = run_main(mode, n, function)
@@ -235,7 +235,7 @@ class EngineTests(unittest.TestCase):
     def test_interrupt(self):
         with patch.dict(os.environ, FAKE_ITL="2ms"):
             for boundary in (16, 64, 256):
-                row = l4.interrupt(True, boundary, QUESTIONS[boundary % 7])
+                row = gpu.interrupt(True, boundary, QUESTIONS[boundary % 7])
                 first, second = row["usage"]["parity"]["attempts"]
                 self.assertNotEqual(first["replica"], second["replica"])
                 self.assertEqual(second["start_at"], boundary)
@@ -257,8 +257,8 @@ class EngineTests(unittest.TestCase):
             killpg(pid, sig)
 
         for boundary in (64, 319):  # The second one gives the whole answer before the kill.
-            with patch.dict(os.environ, FAKE_ITL="2ms"), patch.object(l4.os, "killpg", late):
-                row = l4.interrupt(True, boundary, QUESTIONS[0])
+            with patch.dict(os.environ, FAKE_ITL="2ms"), patch.object(gpu.os, "killpg", late):
+                row = gpu.interrupt(True, boundary, QUESTIONS[0])
             self.assertEqual((row["type"], row["error"]), ("rejected", "the kill missed the boundary"))
         self.assertEqual(len(row["usage"]["parity"]["attempts"]), 1)
 

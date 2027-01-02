@@ -1,4 +1,4 @@
-"""Parity's bounded L4 experiment. Run from the repository root with Modal."""
+"""Parity's bounded GPU experiment. Run from the repository root with Modal."""
 
 import concurrent.futures
 import contextlib
@@ -29,6 +29,7 @@ image = (
     .entrypoint([])
     .env({"HF_HUB_DISABLE_TELEMETRY": "1", "VLLM_NO_USAGE_STATS": "1"})
     .run_commands(
+        "ln -s python3 /usr/bin/python",  # Modal looks for python on the PATH
         f"python3 -c \"from huggingface_hub import snapshot_download; snapshot_download('{MODEL}',revision='{REV}',local_dir='/model',ignore_patterns=['*.bin','*.gguf'])\""
     )
     .add_local_file("bin/parity-gateway-linux", GATEWAY)
@@ -36,7 +37,7 @@ image = (
 
 
 @app.function(
-    image=image, gpu="L4", cpu=4, memory=16384, timeout=180, retries=0, scaledown_window=2
+    image=image, gpu="A10G", cpu=4, memory=16384, timeout=180, retries=0, scaledown_window=2
 )
 def probe():
     import torch
@@ -260,7 +261,7 @@ def lookups(port, before):
     return {name: after[name] - before[name] for name in after}
 
 
-@app.function(image=image, gpu="L4", cpu=4, memory=16384, timeout=10800, scaledown_window=2)
+@app.function(image=image, gpu="A10G", cpu=4, memory=16384, timeout=10800, scaledown_window=2)
 def compare(invariant, questions):
     n = len(questions)
     with serve(PORTS["a"], invariant):
@@ -302,7 +303,7 @@ def compare(invariant, questions):
 
 
 @app.function(
-    image=image, gpu="L4", cpu=6, memory=24576, timeout=1200, retries=0, scaledown_window=2
+    image=image, gpu="A10G", cpu=6, memory=24576, timeout=1200, retries=0, scaledown_window=2
 )
 def interrupt(invariant, boundary, question):
     """Return a rejected trial only if the kill missed the boundary. Raise any other error."""
